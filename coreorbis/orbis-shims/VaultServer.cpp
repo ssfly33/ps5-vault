@@ -1,0 +1,3264 @@
+// PS5 Vault: the helper's LAN page, save / capture management and WebDAV / Telegram backup service.
+//
+// Namespace `captures` and StartServer() keep the names the TV app and installer already use.  This file is also
+// compiled for the Linux host test (VAULT_HOST_TEST): OrbisPaths is replaced by tests/vault_host_shim.cpp and the CA
+// bundle comes from VAULT_CA_FILE instead of the embedded copy.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "VaultServer.h"
+#include "OrbisPaths.h"
+
+#include <curl/curl.h>
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <initializer_list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <sstream>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifndef GENPLUS_PS5_VERSION
+#define GENPLUS_PS5_VERSION "1.0.0"
+#endif
+
+namespace captures
+{
+namespace
+{
+const char kPage[] =
+#include "vault_page.inc"
+	;
+
+// ---- folders -------------------------------------------------------------------------------------------------
+std::string Env(const char* name)
+{
+	const char* v = getenv(name);
+	return v && *v ? std::string(v) : std::string();
+}
+
+const std::string& AvRoot()
+{
+#ifdef VAULT_HOST_TEST
+	static const std::string root = Env("VAULT_AV_ROOT").empty() ? "/user/av_contents" : Env("VAULT_AV_ROOT");
+#else
+	static const std::string root = "/user/av_contents";
+#endif
+	return root;
+}
+
+const std::string& HomeRoot()
+{
+#ifdef VAULT_HOST_TEST
+	static const std::string root = Env("VAULT_HOME_ROOT").empty() ? "/user/home" : Env("VAULT_HOME_ROOT");
+#else
+	static const std::string root = "/user/home";
+#endif
+	return root;
+}
+
+const std::string& AppMetaRoot()
+{
+#ifdef VAULT_HOST_TEST
+	static const std::string root = Env("VAULT_APPMETA_ROOT").empty() ? "/user/appmeta" : Env("VAULT_APPMETA_ROOT");
+#else
+	static const std::string root = "/user/appmeta";
+#endif
+	return root;
+}
+
+std::string Trim(const std::string& s)
+{
+	size_t a = 0, b = s.size();
+	while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+		a++;
+	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
+		b--;
+	return s.substr(a, b - a);
+}
+
+bool EndsWith(const std::string& s, const char* suffix)
+{
+	const size_t n = strlen(suffix);
+	if (s.size() < n)
+		return false;
+	for (size_t i = 0; i < n; i++)
+		if (tolower(uint8_t(s[s.size() - n + i])) != tolower(uint8_t(suffix[i])))
+			return false;
+	return true;
+}
+
+std::string Lower(std::string s)
+{
+	for (char& c : s)
+		c = char(tolower(uint8_t(c)));
+	return s;
+}
+
+std::string BaseName(const std::string& s)
+{
+	const size_t p = s.find_last_of('/');
+	return p == std::string::npos ? s : s.substr(p + 1);
+}
+
+bool IsTitleId(const std::string& tid)
+{
+	if (tid.size() != 9)
+		return false;
+	for (int i = 0; i < 4; i++)
+		if (!isalpha(uint8_t(tid[size_t(i)])))
+			return false;
+	for (int i = 4; i < 9; i++)
+		if (!isdigit(uint8_t(tid[size_t(i)])))
+			return false;
+	return true;
+}
+
+bool IsValidTid(const std::string& tid)
+{
+	if (tid.empty() || tid.size() > 16)
+		return false;
+	for (char c : tid)
+		if (!(isalnum(uint8_t(c)) || c == '_' || c == '-'))
+			return false;
+	return true;
+}
+
+std::string IconPath(const std::string& tid)
+{
+	return AppMetaRoot() + "/" + tid + "/icon0.png";
+}
+
+// ---- config --------------------------------------------------------------------------------------------------
+struct Config
+{
+	std::string webdav_url;
+	std::string webdav_dir = "PS5Vault";
+	std::string webdav_user, webdav_pass;
+	std::string tg_token, tg_chat;
+	std::string tg_api = "https://api.telegram.org";
+	std::string tg_proxy;
+	std::string auth_user = "admin", auth_pass;
+	bool insecure_tls = false;
+};
+
+std::mutex g_cfg_lock;
+Config g_cfg;
+bool g_cfg_loaded = false;
+
+std::string EncVal(const std::string& s)
+{
+	static const char* hex = "0123456789ABCDEF";
+	std::string o;
+	for (unsigned char c : s)
+	{
+		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+			o += char(c);
+		else
+		{
+			o += '%';
+			o += hex[c >> 4];
+			o += hex[c & 15];
+		}
+	}
+	return o;
+}
+
+std::string DecVal(const std::string& s)
+{
+	std::string o;
+	for (size_t i = 0; i < s.size(); i++)
+	{
+		if (s[i] == '%' && i + 2 < s.size() && isxdigit(uint8_t(s[i + 1])) && isxdigit(uint8_t(s[i + 2])))
+		{
+			const std::string h = s.substr(i + 1, 2);
+			o += char(strtol(h.c_str(), nullptr, 16));
+			i += 2;
+		}
+		else
+			o += s[i];
+	}
+	return o;
+}
+
+std::string TrimSlashes(std::string s)
+{
+	while (!s.empty() && s.front() == '/')
+		s.erase(0, 1);
+	while (!s.empty() && s.back() == '/')
+		s.pop_back();
+	return s;
+}
+
+std::string WebDavDir(const Config& c)
+{
+	return TrimSlashes(c.webdav_dir);
+}
+
+Config ReadConfigUnlocked()
+{
+	Config c;
+	FILE* f = fopen((OrbisRoot() + "/vault.conf").c_str(), "rb");
+	if (!f)
+		return c;
+	char line[8192];
+	while (fgets(line, sizeof(line), f))
+	{
+		std::string l = Trim(line);
+		if (l.empty() || l[0] == '#')
+			continue;
+		const size_t eq = l.find('=');
+		if (eq == std::string::npos)
+			continue;
+		const std::string k = l.substr(0, eq), v = DecVal(l.substr(eq + 1));
+		if (k == "webdav_url")
+			c.webdav_url = v;
+		else if (k == "webdav_dir")
+			c.webdav_dir = v.empty() ? "PS5Vault" : v;
+		else if (k == "webdav_user")
+			c.webdav_user = v;
+		else if (k == "webdav_pass")
+			c.webdav_pass = v;
+		else if (k == "tg_token")
+			c.tg_token = v;
+		else if (k == "tg_chat")
+			c.tg_chat = v;
+		else if (k == "tg_api")
+			c.tg_api = v.empty() ? "https://api.telegram.org" : v;
+		else if (k == "tg_proxy")
+			c.tg_proxy = v;
+		else if (k == "auth_user")
+			c.auth_user = v.empty() ? "admin" : v;
+		else if (k == "auth_pass")
+			c.auth_pass = v;
+		else if (k == "insecure_tls")
+			c.insecure_tls = v == "1" || Lower(v) == "true";
+	}
+	fclose(f);
+	return c;
+}
+
+void EnsureConfig()
+{
+	std::lock_guard<std::mutex> l(g_cfg_lock);
+	if (!g_cfg_loaded)
+	{
+		g_cfg = ReadConfigUnlocked();
+		g_cfg_loaded = true;
+	}
+}
+
+Config Cfg()
+{
+	EnsureConfig();
+	std::lock_guard<std::mutex> l(g_cfg_lock);
+	return g_cfg;
+}
+
+bool SaveConfig(const Config& c, std::string& err)
+{
+	if (!OrbisMkdirs(OrbisRoot()))
+	{
+		err = "无法创建 " + OrbisRoot();
+		return false;
+	}
+	const std::string path = OrbisRoot() + "/vault.conf";
+	const std::string tmp = path + ".tmp";
+	FILE* f = fopen(tmp.c_str(), "wb");
+	if (!f)
+	{
+		err = std::string("无法写入配置: ") + strerror(errno);
+		return false;
+	}
+	fprintf(f, "# PS5 Vault settings\n");
+	fprintf(f, "webdav_url=%s\n", EncVal(c.webdav_url).c_str());
+	fprintf(f, "webdav_dir=%s\n", EncVal(c.webdav_dir).c_str());
+	fprintf(f, "webdav_user=%s\n", EncVal(c.webdav_user).c_str());
+	fprintf(f, "webdav_pass=%s\n", EncVal(c.webdav_pass).c_str());
+	fprintf(f, "tg_token=%s\n", EncVal(c.tg_token).c_str());
+	fprintf(f, "tg_chat=%s\n", EncVal(c.tg_chat).c_str());
+	fprintf(f, "tg_api=%s\n", EncVal(c.tg_api).c_str());
+	fprintf(f, "tg_proxy=%s\n", EncVal(c.tg_proxy).c_str());
+	fprintf(f, "auth_user=%s\n", EncVal(c.auth_user).c_str());
+	fprintf(f, "auth_pass=%s\n", EncVal(c.auth_pass).c_str());
+	fprintf(f, "insecure_tls=%d\n", c.insecure_tls ? 1 : 0);
+	const bool ok = fflush(f) == 0;
+	fclose(f);
+	if (!ok || rename(tmp.c_str(), path.c_str()) != 0)
+	{
+		err = std::string("保存配置失败: ") + strerror(errno);
+		unlink(tmp.c_str());
+		return false;
+	}
+	chmod(path.c_str(), 0600);
+	std::lock_guard<std::mutex> l(g_cfg_lock);
+	g_cfg = c;
+	g_cfg_loaded = true;
+	return true;
+}
+
+// ---- captures ------------------------------------------------------------------------------------------------
+std::atomic<int> g_photos{0}, g_videos{0}, g_saves{0};
+std::atomic<unsigned> g_sent{0};
+std::atomic<int> g_listen{-1};
+std::atomic<bool> g_web_up{false};
+
+struct Item
+{
+	std::string id, game;
+	bool video = false;
+	long long size = 0;
+	long long mtime = 0;
+	bool thumb = false;
+};
+
+bool SafeId(const std::string& id)
+{
+	if (id.size() < 10 || id.size() > 1024)
+		return false;
+	if (id.rfind("photo/", 0) != 0 && id.rfind("video/", 0) != 0)
+		return false;
+	int slashes = 0;
+	char prev = 0;
+	size_t segStart = 0;
+	auto badSeg = [&](size_t a, size_t b) {
+		return b == a || (b - a == 1 && id[a] == '.') || (b - a == 2 && id[a] == '.' && id[a + 1] == '.');
+	};
+	for (size_t i = 0; i < id.size(); i++)
+	{
+		const char c = id[i];
+		if (c == '/')
+		{
+			if (prev == '/')
+				return false;
+			if (badSeg(segStart, i))
+				return false;
+			segStart = i + 1;
+			slashes++;
+		}
+		else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F || c == '\\')
+			return false;
+		prev = c;
+	}
+	return slashes >= 2 && slashes <= 7 && prev != '/' && !badSeg(segStart, id.size());
+}
+
+std::string AvPath(const std::string& id)
+{
+	const size_t s = id.find('/');
+	return id[s + 1] == '_' ? id : id.substr(0, s) + "/NPXS40087" + id.substr(s);
+}
+
+std::string FilePath(const std::string& id)
+{
+	return AvRoot() + "/" + AvPath(id);
+}
+
+std::string SendPath(const std::string& id)
+{
+	return FilePath(id);
+}
+
+std::string ThumbPath(const std::string& id)
+{
+	return AvRoot() + "/thumbnails/" + AvPath(id) + ".jpg";
+}
+
+bool ThumbExists(const std::string& id, std::string* out = nullptr)
+{
+	const std::string base = AvRoot() + "/thumbnails/" + AvPath(id);
+	const std::string jpg = base + ".jpg", jpeg = base + ".jpeg";
+	struct stat st;
+	if (stat(jpg.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+	{
+		if (out)
+			*out = jpg;
+		return true;
+	}
+	if (stat(jpeg.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+	{
+		if (out)
+			*out = jpeg;
+		return true;
+	}
+	return false;
+}
+
+std::string GameOf(const std::string& id)
+{
+	const size_t a = id.find('/'), b = id.find('/', a + 1);
+	if (a == std::string::npos || b == std::string::npos)
+		return "";
+	const std::string first = id.substr(a + 1, b - a - 1);
+	if (first.empty() || first[0] != '_')
+		return first;
+	const size_t c = id.find('/', b + 1);
+	return c == std::string::npos ? first : id.substr(b + 1, c - b - 1);
+}
+
+// The path below the game folder in an id: "photo/PPSA.../0f4/x.jpg" -> "0f4/x.jpg",
+// "photo/_QkVidEdt/PPSA.../0f4/x.mp4" -> "0f4/x.mp4", "video/_QkVidEdt/x.mp4" -> "x.mp4".
+std::string RelUnderGame(const std::string& id)
+{
+	const size_t a = id.find('/'), b = id.find('/', a + 1), c = id.find('/', b + 1);
+	if (b == std::string::npos)
+		return BaseName(id);
+	const std::string first = id.substr(a + 1, b - a - 1);
+	if (first.empty() || first[0] != '_')
+		return c == std::string::npos ? "" : id.substr(c + 1);
+	return c == std::string::npos ? id.substr(b + 1) : id.substr(c + 1);
+}
+
+bool Ext(const std::string& n, std::initializer_list<const char*> exts)
+{
+	const std::string lower = Lower(n);
+	for (const char* e : exts)
+	{
+		const size_t l = strlen(e);
+		if (lower.size() > l && lower.compare(lower.size() - l, l, e) == 0)
+			return true;
+	}
+	return false;
+}
+
+void ScanDir(const std::string& dir, const std::string& prefix, bool video, int depth, std::vector<Item>& out)
+{
+	DIR* d = opendir(dir.c_str());
+	if (!d)
+		return;
+	while (struct dirent* e = readdir(d))
+	{
+		const std::string n = e->d_name;
+		if (n[0] == '.')
+			continue;
+		const std::string path = dir + "/" + n;
+		struct stat st;
+		if (stat(path.c_str(), &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode))
+		{
+			if (depth > 0)
+				ScanDir(path, prefix + "/" + n, video, depth - 1, out);
+			continue;
+		}
+		if (!S_ISREG(st.st_mode) || !(video ? Ext(n, {".mp4", ".webm"}) : Ext(n, {".jpg", ".jpeg", ".png", ".webp"})))
+			continue;
+		Item it;
+		it.id = prefix + "/" + n;
+		it.video = video;
+		it.size = st.st_size;
+		it.mtime = st.st_mtime;
+		if (SafeId(it.id))
+		{
+			it.game = GameOf(it.id);
+			it.thumb = ThumbExists(it.id);
+			out.push_back(it);
+		}
+	}
+	closedir(d);
+}
+
+std::vector<Item> ScanCaps()
+{
+	std::vector<Item> out;
+	for (const char* kind : {"photo", "video"})
+	{
+		const std::string base = AvRoot() + "/" + kind;
+		DIR* sources = opendir(base.c_str());
+		if (!sources)
+			continue;
+		while (struct dirent* src = readdir(sources))
+		{
+			const std::string n = src->d_name;
+			if (n == "NPXS40087")
+				ScanDir(base + "/" + n, kind, kind[0] == 'v', 3, out);
+			else if (n[0] == '_')
+				ScanDir(base + "/" + n, std::string(kind) + "/" + n, kind[0] == 'v', 3, out);
+		}
+		closedir(sources);
+	}
+	std::sort(out.begin(), out.end(), [](const Item& a, const Item& b) { return a.mtime > b.mtime; });
+	int p = 0, v = 0;
+	for (const Item& it : out)
+		(it.video ? v : p)++;
+	g_photos = p;
+	g_videos = v;
+	return out;
+}
+
+uint32_t Be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+uint32_t Le32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
+
+std::string Ps4Title(const std::string& tid)
+{
+	for (const char* base : {"/user/app/", "/mnt/ext0/user/app/", "/mnt/ext1/user/app/"})
+	{
+		const int fd = open((std::string(base) + tid + "/app.pkg").c_str(), O_RDONLY);
+		if (fd < 0)
+			continue;
+		uint8_t h[32];
+		std::string title;
+		if (pread(fd, h, sizeof(h), 0) == ssize_t(sizeof(h)) && Be32(h) == 0x7F434E54)
+		{
+			const uint32_t count = Be32(h + 0x10), table = Be32(h + 0x18);
+			std::vector<uint8_t> t(size_t(std::min<uint32_t>(count, 4096)) * 32);
+			if (pread(fd, t.data(), t.size(), table) == ssize_t(t.size()))
+				for (size_t i = 0; i + 32 <= t.size(); i += 32)
+					if (Be32(&t[i]) == 0x1000)
+					{
+						const uint32_t off = Be32(&t[i + 16]), size = Be32(&t[i + 20]);
+						std::vector<uint8_t> sfo(std::min<uint32_t>(size, 65536));
+						if (pread(fd, sfo.data(), sfo.size(), off) != ssize_t(sfo.size()) || sfo.size() < 20 ||
+							Le32(&sfo[0]) != 0x46535000)
+							break;
+						const uint32_t keys = Le32(&sfo[8]), data = Le32(&sfo[12]), n = Le32(&sfo[16]);
+						for (uint32_t e = 0; e < n && 20 + e * 16 + 16 <= sfo.size(); e++)
+						{
+							const uint8_t* ix = &sfo[20 + e * 16];
+							const uint32_t ko = keys + (ix[0] | ix[1] << 8), len = Le32(ix + 4),
+										   dofs = data + Le32(ix + 12);
+							if (ko < sfo.size() && strcmp(reinterpret_cast<const char*>(&sfo[ko]), "TITLE") == 0 &&
+								dofs + len <= sfo.size())
+							{
+								title.assign(reinterpret_cast<const char*>(&sfo[dofs]), len);
+								title = title.c_str();
+							}
+						}
+						break;
+					}
+		}
+		close(fd);
+		if (!title.empty())
+			return title;
+	}
+	if (FILE* f = fopen((AppMetaRoot() + "/" + tid + "/pronunciation.xml").c_str(), "rb"))
+	{
+		std::string x;
+		char buf[4096];
+		size_t r;
+		while ((r = fread(buf, 1, sizeof(buf), f)) > 0 && x.size() < 65536)
+			x.append(buf, r);
+		fclose(f);
+		size_t lang = x.find("<language id=\"01\"");
+		if (lang == std::string::npos)
+			lang = 0;
+		const size_t a = x.find('>', x.find("<text", lang));
+		const size_t b = a == std::string::npos ? a : x.find("</text>", a);
+		if (b != std::string::npos)
+			return x.substr(a + 1, b - a - 1);
+	}
+	return "";
+}
+
+std::string GameName(const std::string& tid)
+{
+	static std::mutex lock;
+	static std::map<std::string, std::string> cache;
+	{
+		std::lock_guard<std::mutex> g(lock);
+		auto it = cache.find(tid);
+		if (it != cache.end())
+			return it->second;
+	}
+	if (tid.empty())
+		return "Unknown";
+	std::string name;
+	if (tid == "_QkVidEdt")
+		name = "Edited videos";
+	else if (tid == "_ContExpt")
+		name = "Exported";
+	else if (tid[0] == '_')
+		name = tid.substr(1);
+	else
+	{
+		name = tid.rfind("NPXS", 0) == 0 ? "PS5" : tid;
+		for (const std::string& p : {AppMetaRoot() + "/" + tid + "/param.json",
+									 "/system_ex/app/" + tid + "/sce_sys/param.json"})
+			if (FILE* f = fopen(p.c_str(), "rb"))
+			{
+				std::string j;
+				char buf[8192];
+				size_t n;
+				while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && j.size() < 262144)
+					j.append(buf, n);
+				fclose(f);
+				const size_t k = j.find("\"titleName\"");
+				if (k != std::string::npos)
+				{
+					const size_t q1 = j.find('"', j.find(':', k) + 1);
+					const size_t q2 = q1 == std::string::npos ? q1 : j.find('"', q1 + 1);
+					if (q2 != std::string::npos && q2 > q1 + 1)
+					{
+						name = j.substr(q1 + 1, q2 - q1 - 1);
+						break;
+					}
+				}
+			}
+		if (name == tid && tid.rfind("CUSA", 0) == 0)
+		{
+			const std::string t = Ps4Title(tid);
+			if (!t.empty())
+				name = t;
+		}
+	}
+	std::lock_guard<std::mutex> g(lock);
+	cache[tid] = name;
+	return name;
+}
+
+// ---- saves ---------------------------------------------------------------------------------------------------
+struct SaveEntry
+{
+	std::string id, kind, uid, tid, name;
+	int files = 0;
+	long long size = 0, mtime = 0;
+};
+
+struct LocalFile
+{
+	std::string rel, path;
+	long long size = 0, mtime = 0;
+};
+
+bool ParseSaveId(const std::string& id, std::string& kind, std::string& uid, std::string& tid)
+{
+	if (id.rfind("save/", 0) != 0)
+		return false;
+	const size_t a = id.find('/', 5), b = a == std::string::npos ? a : id.find('/', a + 1);
+	if (a == std::string::npos || b == std::string::npos || id.find('/', b + 1) != std::string::npos)
+		return false;
+	kind = id.substr(5, a - 5);
+	uid = id.substr(a + 1, b - a - 1);
+	tid = id.substr(b + 1);
+	if (kind != "savedata_prospero" && kind != "savedata")
+		return false;
+	if (tid.empty() || tid.size() > 32 || uid.empty() || uid.size() > 32)
+		return false;
+	for (char c : uid)
+		if (!(isalnum(uint8_t(c)) || c == '_' || c == '-'))
+			return false;
+	return IsTitleId(tid);
+}
+
+std::string SaveDirPath(const std::string& kind, const std::string& uid, const std::string& tid)
+{
+	return HomeRoot() + "/" + uid + "/" + kind + "/" + tid;
+}
+
+std::string SaveId(const std::string& kind, const std::string& uid, const std::string& tid)
+{
+	return "save/" + kind + "/" + uid + "/" + tid;
+}
+
+void SumDir(const std::string& path, int& files, long long& bytes, long long& mtime, int depth)
+{
+	if (depth > 12)
+		return;
+	struct stat st;
+	if (lstat(path.c_str(), &st) != 0)
+		return;
+	if (S_ISREG(st.st_mode))
+	{
+		files++;
+		bytes += st.st_size;
+		if (st.st_mtime > mtime)
+			mtime = st.st_mtime;
+		return;
+	}
+	if (!S_ISDIR(st.st_mode))
+		return;
+	DIR* d = opendir(path.c_str());
+	if (!d)
+		return;
+	while (struct dirent* e = readdir(d))
+	{
+		const std::string n = e->d_name;
+		if (n == "." || n == "..")
+			continue;
+		SumDir(path + "/" + n, files, bytes, mtime, depth + 1);
+	}
+	closedir(d);
+}
+
+std::vector<SaveEntry> ScanSaves()
+{
+	std::vector<SaveEntry> out;
+	DIR* home = opendir(HomeRoot().c_str());
+	if (home)
+	{
+		while (struct dirent* u = readdir(home))
+		{
+			const std::string uid = u->d_name;
+			if (uid[0] == '.')
+				continue;
+			struct stat ust;
+			const std::string upath = HomeRoot() + "/" + uid;
+			if (lstat(upath.c_str(), &ust) != 0 || !S_ISDIR(ust.st_mode))
+				continue;
+			bool uid_ok = uid.size() <= 32;
+			for (char c : uid)
+				if (!(isalnum(uint8_t(c)) || c == '_' || c == '-'))
+					uid_ok = false;
+			if (!uid_ok)
+				continue;
+			for (const char* kind : {"savedata_prospero", "savedata"})
+			{
+				const std::string kdir = upath + "/" + kind;
+				DIR* d = opendir(kdir.c_str());
+				if (!d)
+					continue;
+				while (struct dirent* e = readdir(d))
+				{
+					const std::string tid = e->d_name;
+					if (!IsTitleId(tid))
+						continue;
+					const std::string tdir = kdir + "/" + tid;
+					struct stat tst;
+					if (lstat(tdir.c_str(), &tst) != 0 || !S_ISDIR(tst.st_mode))
+						continue;
+					SaveEntry s;
+					s.kind = kind;
+					s.uid = uid;
+					s.tid = tid;
+					s.id = SaveId(kind, uid, tid);
+					s.name = GameName(tid);
+					SumDir(tdir, s.files, s.size, s.mtime, 0);
+					if (s.files > 0)
+						out.push_back(s);
+				}
+				closedir(d);
+			}
+		}
+		closedir(home);
+	}
+	std::sort(out.begin(), out.end(), [](const SaveEntry& a, const SaveEntry& b) {
+		if (a.name != b.name)
+			return a.name < b.name;
+		if (a.tid != b.tid)
+			return a.tid < b.tid;
+		return a.id < b.id;
+	});
+	g_saves = int(out.size());
+	return out;
+}
+
+void CollectSaveFiles(const std::string& dir, const std::string& rel, std::vector<LocalFile>& out, int depth)
+{
+	if (depth > 16)
+		return;
+	DIR* d = opendir(dir.c_str());
+	if (!d)
+		return;
+	while (struct dirent* e = readdir(d))
+	{
+		const std::string n = e->d_name;
+		if (n == "." || n == "..")
+			continue;
+		const std::string path = dir + "/" + n, r = rel.empty() ? n : rel + "/" + n;
+		struct stat st;
+		if (lstat(path.c_str(), &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode))
+			CollectSaveFiles(path, r, out, depth + 1);
+		else if (S_ISREG(st.st_mode))
+			out.push_back({r, path, st.st_size, st.st_mtime});
+	}
+	closedir(d);
+}
+
+// ---- JSON / text helpers -------------------------------------------------------------------------------------
+std::string JsonEscape(const std::string& s)
+{
+	static const char* hex = "0123456789abcdef";
+	std::string o;
+	for (unsigned char c : s)
+	{
+		switch (c)
+		{
+			case '"': o += "\\\""; break;
+			case '\\': o += "\\\\"; break;
+			case '\n': o += "\\n"; break;
+			case '\r': o += "\\r"; break;
+			case '\t': o += "\\t"; break;
+			case '\b': o += "\\b"; break;
+			case '\f': o += "\\f"; break;
+			default:
+				if (c < 0x20)
+				{
+					o += "\\u00";
+					o += hex[c >> 4];
+					o += hex[c & 15];
+				}
+				else
+					o += char(c);
+		}
+	}
+	return o;
+}
+
+std::string JStr(const std::string& s)
+{
+	return "\"" + JsonEscape(s) + "\"";
+}
+
+std::string BuildCapturesJson(const std::vector<Item>& items)
+{
+	struct Stat
+	{
+		std::string name;
+		int photos = 0, videos = 0;
+		bool icon = false;
+	};
+	std::map<std::string, Stat> games;
+	std::string j = "{\"items\":[";
+	for (size_t i = 0; i < items.size(); i++)
+	{
+		const Item& it = items[i];
+		Stat& s = games[it.game];
+		if (s.name.empty())
+		{
+			s.name = GameName(it.game);
+			s.icon = IsValidTid(it.game) && OrbisIsFile(IconPath(it.game));
+		}
+		(it.video ? s.videos : s.photos)++;
+		char num[128];
+		snprintf(num, sizeof(num), "{\"id\":\"%s\",\"t\":\"%c\",\"g\":\"%s\",\"s\":%lld,\"m\":%lld,\"th\":%s}",
+			JsonEscape(it.id).c_str(), it.video ? 'v' : 'p', JsonEscape(it.game).c_str(), it.size, it.mtime,
+			it.thumb ? "true" : "false");
+		if (i)
+			j += ",";
+		j += num;
+	}
+	j += "],\"games\":[";
+	bool first = true;
+	for (const auto& g : games)
+	{
+		const Stat& s = g.second;
+		char counts[128];
+		snprintf(counts, sizeof(counts), "{\"id\":\"%s\",\"name\":\"%s\",\"n\":%d,\"p\":%d,\"v\":%d,\"icon\":%s}",
+			JsonEscape(g.first).c_str(), JsonEscape(s.name).c_str(), s.photos + s.videos, s.photos, s.videos,
+			s.icon ? "true" : "false");
+		if (!first)
+			j += ",";
+		first = false;
+		j += counts;
+	}
+	j += "]}";
+	return j;
+}
+
+std::string BuildSavesJson(const std::vector<SaveEntry>& saves)
+{
+	std::string j = "{\"items\":[";
+	for (size_t i = 0; i < saves.size(); i++)
+	{
+		const SaveEntry& s = saves[i];
+		char row[512];
+		snprintf(row, sizeof(row), "{\"id\":\"%s\",\"kind\":\"%s\",\"uid\":\"%s\",\"tid\":\"%s\",\"name\":\"%s\","
+								   "\"s\":%lld,\"m\":%lld,\"n\":%d,\"icon\":%s}",
+			JsonEscape(s.id).c_str(), JsonEscape(s.kind).c_str(), JsonEscape(s.uid).c_str(), JsonEscape(s.tid).c_str(),
+			JsonEscape(s.name).c_str(), s.size, s.mtime, s.files,
+			IsValidTid(s.tid) && OrbisIsFile(IconPath(s.tid)) ? "true" : "false");
+		if (i)
+			j += ",";
+		j += row;
+	}
+	j += "]}";
+	return j;
+}
+
+// ---- HTTPS trust store ----------------------------------------------------------------------------------------
+#ifdef VAULT_HOST_TEST
+const std::string& CaPath()
+{
+	static const std::string path = [] {
+		const std::string e = Env("VAULT_CA_FILE");
+		return e.empty() ? std::string("/etc/ssl/certs/ca-certificates.crt") : e;
+	}();
+	return path;
+}
+void EnsureCa() {}
+#else
+extern "C" const unsigned char vault_ca_begin[];
+extern "C" const unsigned char vault_ca_end[];
+
+// A matching-size file is taken as the same bundle (the bundle only changes with a new release of the helper).
+void EnsureCa()
+{
+	const std::string path = OrbisRoot() + "/ca.pem";
+	const size_t size = size_t(vault_ca_end - vault_ca_begin);
+	struct stat st;
+	if (stat(path.c_str(), &st) == 0 && st.st_size == off_t(size))
+		return;
+	if (!OrbisMkdirs(OrbisRoot()))
+		return;
+	FILE* f = fopen(path.c_str(), "wb");
+	if (!f)
+	{
+		OrbisLog("[vault] cannot write %s: %s", path.c_str(), strerror(errno));
+		return;
+	}
+	const bool ok = fwrite(vault_ca_begin, 1, size, f) == size && fflush(f) == 0;
+	fclose(f);
+	if (!ok)
+		OrbisLog("[vault] writing %s failed", path.c_str());
+}
+
+const std::string& CaPath()
+{
+	static const std::string path = OrbisRoot() + "/ca.pem";
+	return path;
+}
+#endif
+
+// ---- curl helpers --------------------------------------------------------------------------------------------
+size_t CurlWrite(char* p, size_t s, size_t n, void* u)
+{
+	const size_t bytes = s * n;
+	static_cast<std::string*>(u)->append(p, bytes);
+	return bytes;
+}
+
+size_t CurlRead(char* p, size_t s, size_t n, void* u)
+{
+	return fread(p, 1, s * n, static_cast<FILE*>(u));
+}
+
+bool IsHttpUrl(const std::string& u)
+{
+	const std::string l = Lower(u);
+	return l.rfind("http://", 0) == 0 || l.rfind("https://", 0) == 0;
+}
+
+void CurlInit(CURL* h, const Config& c, bool telegram)
+{
+	curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 15L);
+	curl_easy_setopt(h, CURLOPT_USERAGENT, "PS5Vault/" GENPLUS_PS5_VERSION);
+	curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
+	if (c.insecure_tls)
+	{
+		curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
+		curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
+	}
+	else
+	{
+		curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 1L);
+		curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 2L);
+		curl_easy_setopt(h, CURLOPT_CAINFO, CaPath().c_str());
+	}
+	if (telegram)
+	{
+		if (!c.tg_proxy.empty())
+			curl_easy_setopt(h, CURLOPT_PROXY, c.tg_proxy.c_str());
+	}
+	else if (!c.webdav_user.empty())
+	{
+		curl_easy_setopt(h, CURLOPT_HTTPAUTH, long(CURLAUTH_BASIC));
+		curl_easy_setopt(h, CURLOPT_USERNAME, c.webdav_user.c_str());
+		curl_easy_setopt(h, CURLOPT_PASSWORD, c.webdav_pass.c_str());
+	}
+}
+
+CURLcode CurlPerformText(CURL* h, long& status, std::string& body, std::string& err)
+{
+	status = 0;
+	body.clear();
+	err.clear();
+	curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, CurlWrite);
+	curl_easy_setopt(h, CURLOPT_WRITEDATA, &body);
+	const CURLcode r = curl_easy_perform(h);
+	if (r != CURLE_OK)
+	{
+		err = curl_easy_strerror(r);
+		return r;
+	}
+	curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+	return CURLE_OK;
+}
+
+std::string CurlFail(CURLcode r, long status, const std::string& body, const std::string& err)
+{
+	if (r != CURLE_OK)
+		return err.empty() ? std::string(curl_easy_strerror(r)) : err;
+	std::string msg = "HTTP " + std::to_string(status);
+	std::string b = Trim(body);
+	if (!b.empty())
+	{
+		for (char& c : b)
+			if (c == '\r' || c == '\n' || c == '\t')
+				c = ' ';
+		if (b.size() > 180)
+			b.resize(180);
+		msg += " " + b;
+	}
+	return msg;
+}
+
+// Unreserved URL bytes stay, everything else is percent-encoded (UTF-8 passes through byte by byte).
+std::string PctEncode(const std::string& s)
+{
+	static const char* hex = "0123456789ABCDEF";
+	std::string o;
+	for (unsigned char c : s)
+	{
+		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+			o += char(c);
+		else
+		{
+			o += '%';
+			o += hex[c >> 4];
+			o += hex[c & 15];
+		}
+	}
+	return o;
+}
+
+std::string EncodePath(const std::string& rel)
+{
+	std::string o;
+	size_t a = 0;
+	while (a <= rel.size())
+	{
+		size_t b = rel.find('/', a);
+		if (b == std::string::npos)
+			b = rel.size();
+		const std::string seg = rel.substr(a, b - a);
+		if (!seg.empty())
+		{
+			if (!o.empty())
+				o += '/';
+			o += PctEncode(seg);
+		}
+		if (b == rel.size())
+			break;
+		a = b + 1;
+	}
+	return o;
+}
+
+std::string TrimRightSlash(std::string s)
+{
+	while (!s.empty() && s.back() == '/')
+		s.pop_back();
+	return s;
+}
+
+std::string DavUrl(const Config& c, const std::string& effRel, bool dir)
+{
+	std::string u = TrimRightSlash(Trim(c.webdav_url));
+	const std::string rel = TrimSlashes(effRel);
+	u += "/";
+	if (!rel.empty())
+	{
+		u += EncodePath(rel);
+		if (dir)
+			u += "/";
+	}
+	return u;
+}
+
+struct RemoteEntry
+{
+	long long size = -1;
+};
+
+struct DavCache
+{
+	std::map<std::string, std::map<std::string, RemoteEntry>> dirs;
+	std::set<std::string> ensured;
+};
+
+// WebDAV methods used here: PROPFIND (Depth: 1), MKCOL and PUT.  The XML parser below is deliberately small: it
+// only needs the href, resourcetype and getcontentlength of each response, and accepts any namespace prefix.
+const char kPropfindBody[] =
+	"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+	"<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>";
+
+std::string XmlUnescape(const std::string& s)
+{
+	std::string o;
+	for (size_t i = 0; i < s.size(); i++)
+	{
+		if (s[i] != '&')
+		{
+			o += s[i];
+			continue;
+		}
+		const size_t e = s.find(';', i + 1);
+		if (e == std::string::npos || e - i > 12)
+		{
+			o += '&';
+			continue;
+		}
+		const std::string ent = s.substr(i + 1, e - i - 1);
+		if (ent == "amp")
+			o += '&';
+		else if (ent == "lt")
+			o += '<';
+		else if (ent == "gt")
+			o += '>';
+		else if (ent == "quot")
+			o += '"';
+		else if (ent == "apos")
+			o += '\'';
+		else if (ent.size() > 1 && ent[0] == '#')
+		{
+			const unsigned long cp = strtoul(ent.c_str() + (ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X') ? 2 : 1),
+				nullptr, (ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X')) ? 16 : 10);
+			if (cp > 0 && cp < 0x80)
+				o += char(cp);
+			else if (cp >= 0x80 && cp < 0x10000)
+			{
+				// UTF-8 encode BMP code points (enough for hrefs; surrogate pairs are not expected in a path).
+				if (cp < 0x800)
+				{
+					o += char(0xC0 | (cp >> 6));
+					o += char(0x80 | (cp & 0x3F));
+				}
+				else
+				{
+					o += char(0xE0 | (cp >> 12));
+					o += char(0x80 | ((cp >> 6) & 0x3F));
+					o += char(0x80 | (cp & 0x3F));
+				}
+			}
+			else
+				o += '?';
+		}
+		else
+		{
+			o += '&';
+			o += ent;
+			o += ';';
+		}
+		i = e;
+	}
+	return o;
+}
+
+std::string PercentDecode(const std::string& s)
+{
+	std::string o;
+	for (size_t i = 0; i < s.size(); i++)
+	{
+		if (s[i] == '%' && i + 2 < s.size() && isxdigit(uint8_t(s[i + 1])) && isxdigit(uint8_t(s[i + 2])))
+		{
+			const std::string h = s.substr(i + 1, 2);
+			o += char(strtol(h.c_str(), nullptr, 16));
+			i += 2;
+		}
+		else
+			o += s[i];
+	}
+	return o;
+}
+
+size_t FindTag(const std::string& lower, const std::string& name, size_t from, bool close)
+{
+	size_t pos = from;
+	while ((pos = lower.find('<', pos)) != std::string::npos)
+	{
+		size_t i = pos + 1;
+		if (i >= lower.size())
+			break;
+		bool isClose = false;
+		if (lower[i] == '/')
+		{
+			isClose = true;
+			i++;
+		}
+		if (i >= lower.size())
+			break;
+		if (lower[i] == '?' || lower[i] == '!')
+		{
+			pos = i;
+			continue;
+		}
+		size_t e = i;
+		while (e < lower.size() && lower[e] != '>' && lower[e] != ' ' && lower[e] != '\t' && lower[e] != '\r' &&
+			   lower[e] != '\n' && lower[e] != '/')
+			e++;
+		std::string tag = lower.substr(i, e - i);
+		const size_t colon = tag.rfind(':');
+		if (colon != std::string::npos)
+			tag = tag.substr(colon + 1);
+		if (isClose == close && tag == name)
+		{
+			if (!close || lower.find('>', e) != std::string::npos)
+				return pos;
+		}
+		pos = i;
+	}
+	return std::string::npos;
+}
+
+std::string XmlInner(const std::string& block, const std::string& name)
+{
+	const std::string low = Lower(block);
+	const size_t a = FindTag(low, name, 0, false);
+	if (a == std::string::npos)
+		return "";
+	const size_t gt = low.find('>', a);
+	if (gt == std::string::npos)
+		return "";
+	const size_t c = FindTag(low, name, gt + 1, true);
+	if (c == std::string::npos)
+		return "";
+	return block.substr(gt + 1, c - gt - 1);
+}
+
+void ParsePropfind(const std::string& xml, std::map<std::string, RemoteEntry>& files)
+{
+	const std::string low = Lower(xml);
+	size_t pos = 0;
+	for (;;)
+	{
+		const size_t a = FindTag(low, "response", pos, false);
+		if (a == std::string::npos)
+			break;
+		size_t e = FindTag(low, "response", a + 1, true);
+		if (e == std::string::npos)
+			e = low.size();
+		const std::string block = xml.substr(a, e - a);
+		const std::string bl = Lower(block);
+		const bool isdir = FindTag(bl, "collection", 0, false) != std::string::npos;
+		std::string href = XmlUnescape(Trim(XmlInner(block, "href")));
+		bool href_dir = !href.empty() && href.back() == '/';
+		std::string name = href.empty() ? "" : PercentDecode(BaseName(href));
+		if (name.empty())
+			name = XmlUnescape(Trim(XmlInner(block, "displayname")));
+		if (!name.empty() && !isdir && !href_dir && name != "." && name != "..")
+		{
+			RemoteEntry re;
+			const std::string len = Trim(XmlInner(block, "getcontentlength"));
+			if (!len.empty())
+				re.size = strtoll(len.c_str(), nullptr, 10);
+			files[name] = re;
+		}
+		pos = e + 1;
+	}
+}
+
+long DoMkcol(const Config& c, const std::string& effRel, std::string& err)
+{
+	CURL* h = curl_easy_init();
+	if (!h)
+	{
+		err = "curl init failed";
+		return 0;
+	}
+	CurlInit(h, c, false);
+	const std::string url = DavUrl(c, effRel, true);
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "MKCOL");
+	curl_easy_setopt(h, CURLOPT_POSTFIELDS, "");
+	curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, 0L);
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_easy_cleanup(h);
+	if (r != CURLE_OK)
+	{
+		err = CurlFail(r, status, body, e);
+		return 0;
+	}
+	if (status != 200 && status != 201 && status != 204 && status != 405 && status != 301 && status != 302)
+		err = CurlFail(r, status, body, e);
+	return status;
+}
+
+bool DoPropfind(const Config& c, const std::string& effRel, std::map<std::string, RemoteEntry>& files, std::string& err)
+{
+	CURL* h = curl_easy_init();
+	if (!h)
+	{
+		err = "curl init failed";
+		return false;
+	}
+	CurlInit(h, c, false);
+	const std::string url = DavUrl(c, effRel, true);
+	curl_slist* headers = nullptr;
+	headers = curl_slist_append(headers, "Depth: 1");
+	headers = curl_slist_append(headers, "Content-Type: application/xml; charset=utf-8");
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "PROPFIND");
+	curl_easy_setopt(h, CURLOPT_POSTFIELDS, kPropfindBody);
+	curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, long(sizeof(kPropfindBody) - 1));
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_slist_free_all(headers);
+	curl_easy_cleanup(h);
+	if (r != CURLE_OK)
+	{
+		err = CurlFail(r, status, body, e);
+		return false;
+	}
+	if (status != 207 && status != 200)
+	{
+		err = CurlFail(r, status, body, e);
+		return false;
+	}
+	files.clear();
+	ParsePropfind(body, files);
+	return true;
+}
+
+bool DoDelete(const Config& c, const std::string& effRel)
+{
+	CURL* h = curl_easy_init();
+	if (!h)
+		return false;
+	CurlInit(h, c, false);
+	const std::string url = DavUrl(c, effRel, true);
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "DELETE");
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_easy_cleanup(h);
+	return r == CURLE_OK && (status == 200 || status == 204 || status == 404);
+}
+
+bool EnsureDirChain(const Config& c, DavCache& cache, const std::string& effRel, std::string& err)
+{
+	const std::string rel = TrimSlashes(effRel);
+	std::string cur;
+	size_t a = 0;
+	while (a < rel.size())
+	{
+		size_t b = rel.find('/', a);
+		if (b == std::string::npos)
+			b = rel.size();
+		const std::string seg = rel.substr(a, b - a);
+		if (!seg.empty())
+		{
+			if (!cur.empty())
+				cur += '/';
+			cur += seg;
+			if (!cache.ensured.count(cur))
+			{
+				std::string e;
+				const long code = DoMkcol(c, cur, e);
+				if (!code)
+				{
+					err = std::string("创建目录 ") + cur + " 失败: " + e;
+					return false;
+				}
+				cache.ensured.insert(cur);
+			}
+		}
+		if (b == rel.size())
+			break;
+		a = b + 1;
+	}
+	return true;
+}
+
+bool GetDirListing(const Config& c, DavCache& cache, const std::string& effRel, const std::string& baseRel,
+	std::string& err)
+{
+	const std::string key = TrimSlashes(baseRel.empty() ? effRel : baseRel + "/" + effRel);
+	if (!EnsureDirChain(c, cache, key, err))
+		return false;
+	auto it = cache.dirs.find(key);
+	if (it != cache.dirs.end())
+		return true;
+	std::map<std::string, RemoteEntry> files;
+	if (!DoPropfind(c, key, files, err))
+		return false;
+	cache.dirs[key] = files;
+	return true;
+}
+
+bool DavPutFile(const Config& c, const std::string& effRel, const LocalFile& f, std::string& err)
+{
+	FILE* fp = fopen(f.path.c_str(), "rb");
+	if (!fp)
+	{
+		err = std::string("无法打开本地文件: ") + strerror(errno);
+		return false;
+	}
+	CURL* h = curl_easy_init();
+	if (!h)
+	{
+		fclose(fp);
+		err = "curl init failed";
+		return false;
+	}
+	CurlInit(h, c, false);
+	const std::string url = DavUrl(c, effRel, false);
+	curl_slist* headers = nullptr;
+	headers = curl_slist_append(headers, "Expect:");
+	headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
+	curl_easy_setopt(h, CURLOPT_READFUNCTION, CurlRead);
+	curl_easy_setopt(h, CURLOPT_READDATA, fp);
+	curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, curl_off_t(f.size));
+	curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
+	curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_slist_free_all(headers);
+	curl_easy_cleanup(h);
+	fclose(fp);
+	if (r != CURLE_OK || (status != 200 && status != 201 && status != 204))
+	{
+		err = CurlFail(r, status, body, e);
+		return false;
+	}
+	return true;
+}
+
+bool TestWebDav(const Config& c, std::string& message)
+{
+	if (!IsHttpUrl(c.webdav_url))
+	{
+		message = "请填写以 http:// 或 https:// 开头的 WebDAV 地址";
+		return false;
+	}
+	std::map<std::string, RemoteEntry> root;
+	std::string err;
+	if (!DoPropfind(c, "", root, err))
+	{
+		message = "连接 WebDAV 失败: " + err;
+		return false;
+	}
+	DavCache cache;
+	const std::string base = WebDavDir(c);
+	if (!base.empty() && !EnsureDirChain(c, cache, base, err))
+	{
+		message = "WebDAV: " + err;
+		return false;
+	}
+	char stamp[64];
+	snprintf(stamp, sizeof(stamp), "_ps5vault_test_%lld", (long long)time(nullptr));
+	const std::string testRel = base.empty() ? std::string(stamp) : base + "/" + stamp;
+	const long code = DoMkcol(c, testRel, err);
+	if (code != 200 && code != 201 && code != 204)
+	{
+		message = "WebDAV 目录可读，但无法创建测试目录（请检查 OpenList 的 WebDAV 权限和写权限）: " +
+				  (err.empty() ? "HTTP " + std::to_string(code) : err);
+		return false;
+	}
+	const bool deleted = DoDelete(c, testRel);
+	message = deleted ? "WebDAV 连接成功，读写权限正常" : "WebDAV 连接成功，但测试目录未能自动删除（不影响备份）";
+	return true;
+}
+
+// ---- Telegram ------------------------------------------------------------------------------------------------
+std::string Utf8Cut(const std::string& s, size_t maxBytes)
+{
+	if (s.size() <= maxBytes)
+		return s;
+	size_t n = maxBytes;
+	while (n > 0 && (uint8_t(s[n]) & 0xC0) == 0x80)
+		n--;
+	return s.substr(0, n);
+}
+
+bool JsonFindString(const std::string& json, const std::string& key, std::string& out)
+{
+	const std::string k = "\"" + key + "\"";
+	const size_t p = json.find(k);
+	if (p == std::string::npos)
+		return false;
+	size_t i = json.find(':', p + k.size());
+	if (i == std::string::npos)
+		return false;
+	i++;
+	while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n'))
+		i++;
+	if (i >= json.size() || json[i] != '"')
+		return false;
+	i++;
+	out.clear();
+	while (i < json.size() && json[i] != '"')
+	{
+		if (json[i] == '\\' && i + 1 < json.size())
+		{
+			const char n = json[i + 1];
+			if (n == 'n')
+				out += '\n';
+			else if (n == 't')
+				out += '\t';
+			else if (n == 'r')
+				out += '\r';
+			else if (n == 'u' && i + 5 < json.size())
+			{
+				const unsigned cp = strtoul(json.substr(i + 2, 4).c_str(), nullptr, 16);
+				if (cp > 0 && cp < 0x80)
+					out += char(cp);
+				else
+					out += '?';
+				i += 4;
+			}
+			else
+				out += n;
+			i += 2;
+		}
+		else
+			out += json[i++];
+	}
+	return i < json.size();
+}
+
+bool JsonOk(const std::string& json)
+{
+	const size_t p = json.find("\"ok\"");
+	if (p == std::string::npos)
+		return false;
+	size_t i = json.find(':', p + 4);
+	if (i == std::string::npos)
+		return false;
+	i++;
+	while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n'))
+		i++;
+	return json.compare(i, 4, "true") == 0;
+}
+
+std::string TgApiBase(const Config& c)
+{
+	return TrimRightSlash(Trim(c.tg_api)) + "/bot" + Trim(c.tg_token);
+}
+
+std::string TgDescription(const std::string& body)
+{
+	std::string d;
+	if (JsonFindString(body, "description", d) && !d.empty())
+		return d;
+	return Trim(body).substr(0, 180);
+}
+
+bool TgGet(const Config& c, const std::string& method, const std::string& query, std::string& out, std::string& err)
+{
+	CURL* h = curl_easy_init();
+	if (!h)
+	{
+		err = "curl init failed";
+		return false;
+	}
+	CurlInit(h, c, true);
+	const std::string url = TgApiBase(c) + "/" + method + (query.empty() ? "" : "?" + query);
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_easy_cleanup(h);
+	out = body;
+	if (r != CURLE_OK)
+	{
+		err = CurlFail(r, status, body, e);
+		return false;
+	}
+	if (status != 200 || !JsonOk(body))
+	{
+		err = "HTTP " + std::to_string(status) + ": " + TgDescription(body);
+		return false;
+	}
+	return true;
+}
+
+bool TestTelegram(const Config& c, std::string& message)
+{
+	if (Trim(c.tg_token).empty())
+	{
+		message = "请先填写 Telegram 机器人令牌";
+		return false;
+	}
+	if (Trim(c.tg_chat).empty())
+	{
+		message = "请先填写接收消息的 Chat ID";
+		return false;
+	}
+	if (!IsHttpUrl(c.tg_api))
+	{
+		message = "Telegram API 地址必须以 http:// 或 https:// 开头";
+		return false;
+	}
+	std::string out, err;
+	if (!TgGet(c, "getMe", "", out, err))
+	{
+		message = "Telegram 机器人校验失败: " + err;
+		return false;
+	}
+	std::string bot;
+	JsonFindString(out, "username", bot);
+	std::string chatOut;
+	if (!TgGet(c, "getChat", "chat_id=" + PctEncode(Trim(c.tg_chat)), chatOut, err))
+	{
+		message = "机器人可用（@" + bot + "），但 Chat ID 校验失败: " + err;
+		return false;
+	}
+	std::string title;
+	if (!JsonFindString(chatOut, "title", title))
+		JsonFindString(chatOut, "first_name", title);
+	message = "Telegram 连接成功：@" + bot + (title.empty() ? "" : "，会话 " + title);
+	return true;
+}
+
+bool TgSendFile(const Config& c, const LocalFile& f, const std::string& game, std::string& err)
+{
+	const std::string name = BaseName(f.path);
+	static const long long kPhotoLimit = 10LL * 1024 * 1024;
+	static const long long kLimit = 50LL * 1024 * 1024;
+	std::string method, field;
+	if (Ext(name, {".jpg", ".jpeg", ".png"}))
+	{
+		if (f.size <= kPhotoLimit)
+		{
+			method = "sendPhoto";
+			field = "photo";
+		}
+		else
+		{
+			method = "sendDocument";
+			field = "document";
+		}
+	}
+	else if (Ext(name, {".mp4"}))
+	{
+		if (f.size > kLimit)
+		{
+			err = "文件超过 Telegram Bot API 的 50MB 上传上限";
+			return false;
+		}
+		method = "sendVideo";
+		field = "video";
+	}
+	else
+	{
+		if (f.size > kLimit)
+		{
+			err = "文件超过 Telegram Bot API 的 50MB 上传上限";
+			return false;
+		}
+		method = "sendDocument";
+		field = "document";
+	}
+	CURL* h = curl_easy_init();
+	if (!h)
+	{
+		err = "curl init failed";
+		return false;
+	}
+	CurlInit(h, c, true);
+	const std::string url = TgApiBase(c) + "/" + method;
+	curl_mime* form = curl_mime_init(h);
+	curl_mimepart* part = curl_mime_addpart(form);
+	curl_mime_name(part, "chat_id");
+	curl_mime_data(part, Trim(c.tg_chat).c_str(), CURL_ZERO_TERMINATED);
+	part = curl_mime_addpart(form);
+	curl_mime_name(part, "caption");
+	const std::string caption = Utf8Cut(game + " · " + name, 800);
+	curl_mime_data(part, caption.c_str(), CURL_ZERO_TERMINATED);
+	if (field == "video")
+	{
+		part = curl_mime_addpart(form);
+		curl_mime_name(part, "supports_streaming");
+		curl_mime_data(part, "true", CURL_ZERO_TERMINATED);
+	}
+	part = curl_mime_addpart(form);
+	curl_mime_name(part, field.c_str());
+	curl_mime_filename(part, name.c_str());
+	curl_mime_filedata(part, f.path.c_str());
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_MIMEPOST, form);
+	curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
+	curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 120L);
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_mime_free(form);
+	curl_easy_cleanup(h);
+	if (r != CURLE_OK)
+	{
+		err = CurlFail(r, status, body, e);
+		return false;
+	}
+	if (status != 200 || !JsonOk(body))
+	{
+		err = "HTTP " + std::to_string(status) + ": " + TgDescription(body);
+		return false;
+	}
+	return true;
+}
+
+// ---- background jobs -----------------------------------------------------------------------------------------
+std::string JoinRel(const std::string& a, const std::string& b)
+{
+	const std::string x = TrimSlashes(a), y = TrimSlashes(b);
+	if (x.empty())
+		return y;
+	if (y.empty())
+		return x;
+	return x + "/" + y;
+}
+
+std::string DirOf(const std::string& rel)
+{
+	const std::string r = TrimSlashes(rel);
+	const size_t p = r.find_last_of('/');
+	return p == std::string::npos ? std::string() : r.substr(0, p);
+}
+
+std::string SizeStr(long long b)
+{
+	char buf[64];
+	if (b < 1024)
+		snprintf(buf, sizeof(buf), "%lld B", b);
+	else if (b < 1024LL * 1024)
+		snprintf(buf, sizeof(buf), "%.1f KB", double(b) / 1024.0);
+	else if (b < 1024LL * 1024 * 1024)
+		snprintf(buf, sizeof(buf), "%.1f MB", double(b) / (1024.0 * 1024.0));
+	else
+		snprintf(buf, sizeof(buf), "%.2f GB", double(b) / (1024.0 * 1024.0 * 1024.0));
+	return buf;
+}
+
+struct Job
+{
+	bool running = false;
+	std::string kind = "none"; // backup-captures | backup-saves | telegram
+	std::string state = "idle"; // idle | running | done | partial | error
+	std::string message;
+	std::string current;
+	int total = 0, done = 0, uploaded = 0, skipped = 0, failed = 0;
+	long long bytes = 0;
+	std::vector<std::string> logs;
+};
+
+std::mutex g_job_lock;
+Job g_job;
+
+void JobLog(const std::string& line)
+{
+	{
+		std::lock_guard<std::mutex> l(g_job_lock);
+		g_job.logs.push_back(line);
+		if (g_job.logs.size() > 200)
+			g_job.logs.erase(g_job.logs.begin());
+		g_job.message = line;
+	}
+	OrbisLog("[vault] %s", line.c_str());
+}
+
+void JobProgress(int total, int done, int uploaded, int skipped, int failed, long long bytes)
+{
+	std::lock_guard<std::mutex> l(g_job_lock);
+	g_job.total = total;
+	g_job.done = done;
+	g_job.uploaded = uploaded;
+	g_job.skipped = skipped;
+	g_job.failed = failed;
+	g_job.bytes = bytes;
+}
+
+void JobSetCurrent(const std::string& cur)
+{
+	std::lock_guard<std::mutex> l(g_job_lock);
+	g_job.current = cur;
+}
+
+void JobEnd(const std::string& state, const std::string& message)
+{
+	{
+		std::lock_guard<std::mutex> l(g_job_lock);
+		g_job.state = state;
+		g_job.message = message;
+		g_job.current.clear();
+		g_job.running = false;
+	}
+	OrbisLog("[vault] job %s: %s", state.c_str(), message.c_str());
+}
+
+std::string JobJson()
+{
+	std::lock_guard<std::mutex> l(g_job_lock);
+	char head[512];
+	snprintf(head, sizeof(head), "{\"running\":%s,\"kind\":\"%s\",\"state\":\"%s\",\"message\":\"%s\",\"current\":\"%s\","
+								   "\"total\":%d,\"done\":%d,\"uploaded\":%d,\"skipped\":%d,\"failed\":%d,\"bytes\":%lld,\"logs\":[",
+		g_job.running ? "true" : "false", JsonEscape(g_job.kind).c_str(), JsonEscape(g_job.state).c_str(),
+		JsonEscape(g_job.message).c_str(), JsonEscape(g_job.current).c_str(), g_job.total, g_job.done, g_job.uploaded,
+		g_job.skipped, g_job.failed, g_job.bytes);
+	std::string j = head;
+	for (size_t i = 0; i < g_job.logs.size(); i++)
+	{
+		if (i)
+			j += ",";
+		j += JStr(g_job.logs[i]);
+	}
+	j += "]}";
+	return j;
+}
+
+struct CaptureTask
+{
+	Item item;
+	LocalFile file;
+};
+
+bool JobCollectCaptures(const std::vector<std::string>& ids, std::vector<CaptureTask>& out)
+{
+	std::set<std::string> wanted(ids.begin(), ids.end());
+	const std::vector<Item> all = ScanCaps();
+	for (const Item& it : all)
+	{
+		if (!wanted.count(it.id))
+			continue;
+		struct stat st;
+		if (stat(FilePath(it.id).c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+			continue;
+		CaptureTask t;
+		t.item = it;
+		t.file.rel = it.id;
+		t.file.path = FilePath(it.id);
+		t.file.size = st.st_size;
+		t.file.mtime = st.st_mtime;
+		out.push_back(t);
+	}
+	return !out.empty();
+}
+
+// Common part of an upload task: look at the directory listing first.  A remote file with the same name and the same
+// size (when the server reports a size) is considered already backed up; a different size is overwritten.
+bool JobUploadOne(const Config& c, DavCache& cache, const std::string& remoteRel, const LocalFile& f, bool& skipped,
+	std::string& err)
+{
+	skipped = false;
+	const std::string dir = DirOf(remoteRel), name = BaseName(remoteRel);
+	if (!GetDirListing(c, cache, dir, "", err))
+		return false;
+	std::map<std::string, RemoteEntry>& files = cache.dirs[dir];
+	const auto it = files.find(name);
+	if (it != files.end() && (it->second.size < 0 || it->second.size == f.size))
+	{
+		skipped = true;
+		return true;
+	}
+	if (!DavPutFile(c, remoteRel, f, err))
+		return false;
+	files[name].size = f.size;
+	return true;
+}
+
+std::string RemoteGame(const std::string& game)
+{
+	return IsValidTid(game) ? game : std::string("Other");
+}
+
+void JobBackupCaptures(const std::vector<std::string>& ids)
+{
+	Config c = Cfg();
+	if (!IsHttpUrl(c.webdav_url))
+	{
+		JobEnd("error", "请先在设置中填写 WebDAV 地址");
+		return;
+	}
+	DavCache cache;
+	std::string err;
+	if (!GetDirListing(c, cache, "", "", err))
+	{
+		JobEnd("error", "WebDAV 连接失败: " + err);
+		return;
+	}
+	std::vector<CaptureTask> tasks;
+	if (!JobCollectCaptures(ids, tasks))
+	{
+		JobProgress(0, 0, 0, 0, 0, 0);
+		JobEnd("done", "没有找到可备份的截图或视频");
+		return;
+	}
+	const std::string base = WebDavDir(c);
+	int total = int(tasks.size()), done = 0, uploaded = 0, skipped = 0, failed = 0;
+	long long bytes = 0;
+	JobProgress(total, 0, 0, 0, 0, 0);
+	for (const CaptureTask& t : tasks)
+	{
+		const std::string name = BaseName(t.file.rel);
+		JobSetCurrent(name);
+		const std::string rel = JoinRel(JoinRel(JoinRel(base, "captures"), RemoteGame(t.item.game)),
+			RelUnderGame(t.item.id));
+		bool sk = false;
+		std::string e;
+		if (!JobUploadOne(c, cache, rel, t.file, sk, e))
+		{
+			failed++;
+			JobLog("上传失败: " + name + ": " + e);
+		}
+		else if (sk)
+		{
+			skipped++;
+			JobLog("网盘已存在，跳过: " + name);
+		}
+		else
+		{
+			uploaded++;
+			bytes += t.file.size;
+			JobLog("上传完成: " + name + " (" + SizeStr(t.file.size) + ")");
+		}
+		done++;
+		JobProgress(total, done, uploaded, skipped, failed, bytes);
+	}
+	char msg[256];
+	snprintf(msg, sizeof(msg), "完成：上传 %d 个，已存在跳过 %d 个，失败 %d 个（共 %s）", uploaded, skipped, failed,
+		SizeStr(bytes).c_str());
+	JobEnd(failed ? "partial" : "done", msg);
+}
+
+struct SaveTask
+{
+	LocalFile file;
+	std::string uid, kind, tid;
+};
+
+void JobBackupSaves(const std::vector<std::string>& ids)
+{
+	Config c = Cfg();
+	if (!IsHttpUrl(c.webdav_url))
+	{
+		JobEnd("error", "请先在设置中填写 WebDAV 地址");
+		return;
+	}
+	DavCache cache;
+	std::string err;
+	if (!GetDirListing(c, cache, "", "", err))
+	{
+		JobEnd("error", "WebDAV 连接失败: " + err);
+		return;
+	}
+	const std::string base = WebDavDir(c);
+	const std::vector<SaveEntry> saves = ScanSaves();
+	std::map<std::string, SaveEntry> byId;
+	for (const SaveEntry& s : saves)
+		byId[s.id] = s;
+	std::vector<SaveTask> tasks;
+	int invalid = 0;
+	for (const std::string& id : ids)
+	{
+		std::string kind, uid, tid;
+		if (!ParseSaveId(id, kind, uid, tid))
+		{
+			invalid++;
+			JobLog("无效存档: " + id);
+			continue;
+		}
+		const auto it = byId.find(id);
+		if (it == byId.end())
+		{
+			invalid++;
+			JobLog("存档不存在: " + id);
+			continue;
+		}
+		std::vector<LocalFile> files;
+		CollectSaveFiles(SaveDirPath(kind, uid, tid), "", files, 0);
+		if (files.empty())
+		{
+			invalid++;
+			JobLog("存档目录为空: " + it->second.name);
+			continue;
+		}
+		for (const LocalFile& f : files)
+		{
+			SaveTask t;
+			t.file = f;
+			t.uid = uid;
+			t.kind = kind;
+			t.tid = tid;
+			tasks.push_back(t);
+		}
+	}
+	if (tasks.empty())
+	{
+		JobProgress(invalid, invalid, 0, 0, invalid, 0);
+		JobEnd(invalid ? "partial" : "done", "没有可备份的存档文件");
+		return;
+	}
+	int total = int(tasks.size()) + invalid, done = invalid, uploaded = 0, skipped = 0, failed = invalid;
+	long long bytes = 0;
+	JobProgress(total, done, 0, 0, failed, 0);
+	std::string currentSave;
+	for (const SaveTask& t : tasks)
+	{
+		const SaveEntry& s = byId[SaveId(t.kind, t.uid, t.tid)];
+		if (currentSave != s.id)
+		{
+			currentSave = s.id;
+			JobSetCurrent(s.name + " / " + s.kind);
+		}
+		const std::string rel = JoinRel(JoinRel(JoinRel(JoinRel(JoinRel(base, "saves"), t.uid), t.kind), t.tid),
+			t.file.rel);
+		bool sk = false;
+		std::string e;
+		if (!JobUploadOne(c, cache, rel, t.file, sk, e))
+		{
+			failed++;
+			JobLog("存档上传失败: " + s.name + "/" + t.file.rel + ": " + e);
+		}
+		else if (sk)
+		{
+			skipped++;
+		}
+		else
+		{
+			uploaded++;
+			bytes += t.file.size;
+		}
+		done++;
+		JobProgress(total, done, uploaded, skipped, failed, bytes);
+	}
+	char msg[256];
+	snprintf(msg, sizeof(msg), "完成：上传 %d 个文件，已存在跳过 %d 个，失败 %d 个（共 %s）", uploaded, skipped, failed,
+		SizeStr(bytes).c_str());
+	JobEnd(failed ? "partial" : "done", msg);
+}
+
+void JobTelegram(const std::vector<std::string>& ids)
+{
+	Config c = Cfg();
+	if (Trim(c.tg_token).empty() || Trim(c.tg_chat).empty())
+	{
+		JobEnd("error", "请先在设置中填写 Telegram 机器人令牌和 Chat ID");
+		return;
+	}
+	if (!IsHttpUrl(c.tg_api))
+	{
+		JobEnd("error", "Telegram API 地址无效");
+		return;
+	}
+	std::vector<CaptureTask> tasks;
+	if (!JobCollectCaptures(ids, tasks))
+	{
+		JobProgress(0, 0, 0, 0, 0, 0);
+		JobEnd("done", "没有找到可发送的截图或视频");
+		return;
+	}
+	int total = int(tasks.size()), done = 0, sent = 0, failed = 0;
+	long long bytes = 0;
+	JobProgress(total, 0, 0, 0, 0, 0);
+	for (const CaptureTask& t : tasks)
+	{
+		const std::string name = BaseName(t.file.rel);
+		JobSetCurrent(name);
+		std::string e;
+		if (TgSendFile(c, t.file, GameName(t.item.game), e))
+		{
+			sent++;
+			bytes += t.file.size;
+			g_sent++;
+			JobLog("Telegram 发送成功: " + name);
+		}
+		else
+		{
+			failed++;
+			JobLog("Telegram 发送失败: " + name + ": " + e);
+		}
+		done++;
+		JobProgress(total, done, sent, 0, failed, bytes);
+	}
+	char msg[256];
+	snprintf(msg, sizeof(msg), "完成：发送 %d 个，失败 %d 个（共 %s）", sent, failed, SizeStr(bytes).c_str());
+	JobEnd(failed ? "partial" : "done", msg);
+}
+
+void JobThread(const std::string& kind, const std::vector<std::string>& ids)
+{
+	try
+	{
+		if (kind == "backup-captures")
+			JobBackupCaptures(ids);
+		else if (kind == "backup-saves")
+			JobBackupSaves(ids);
+		else if (kind == "telegram")
+			JobTelegram(ids);
+		else
+			JobEnd("error", "未知任务类型");
+	}
+	catch (const std::exception& e)
+	{
+		JobEnd("error", std::string("任务异常: ") + e.what());
+	}
+	catch (...)
+	{
+		JobEnd("error", "任务异常");
+	}
+}
+
+struct JobArgs
+{
+	std::string kind;
+	std::vector<std::string> ids;
+};
+
+void* JobThreadEntry(void* p)
+{
+	std::unique_ptr<JobArgs> a(static_cast<JobArgs*>(p));
+	JobThread(a->kind, a->ids);
+	return nullptr;
+}
+
+bool StartJob(const std::string& kind, const std::vector<std::string>& ids, std::string& err)
+{
+	if (kind != "backup-captures" && kind != "backup-saves" && kind != "telegram")
+	{
+		err = "未知任务类型";
+		return false;
+	}
+	if (ids.empty())
+	{
+		err = "没有选择任何项目";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> l(g_job_lock);
+		if (g_job.running)
+		{
+			err = "已有任务正在运行，请等待它完成";
+			return false;
+		}
+		g_job = Job();
+		g_job.running = true;
+		g_job.kind = kind;
+		g_job.state = "running";
+		g_job.message = kind == "telegram" ? "正在发送到 Telegram…" : "正在备份到 WebDAV…";
+	}
+	JobArgs* args = new (std::nothrow) JobArgs{kind, ids};
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+	pthread_t t;
+	const int rc = args ? pthread_create(&t, &attr, JobThreadEntry, args) : ENOMEM;
+	pthread_attr_destroy(&attr);
+	if (rc != 0)
+	{
+		delete args;
+		{
+			std::lock_guard<std::mutex> l(g_job_lock);
+			g_job.running = false;
+			g_job.state = "error";
+			g_job.message = "无法启动后台任务";
+		}
+		err = "无法启动后台任务";
+		return false;
+	}
+	pthread_detach(t);
+	return true;
+}
+// ---- HTTP server ---------------------------------------------------------------------------------------------
+std::string LanAddress()
+{
+	const int s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0)
+		return "";
+	sockaddr_in a = {};
+	a.sin_family = AF_INET;
+	a.sin_port = htons(53);
+	inet_pton(AF_INET, "192.168.1.1", &a.sin_addr);
+	std::string ip;
+	if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0)
+	{
+		sockaddr_in me = {};
+		socklen_t len = sizeof(me);
+		if (getsockname(s, reinterpret_cast<sockaddr*>(&me), &len) == 0)
+		{
+			char buf[32];
+			inet_ntop(AF_INET, &me.sin_addr, buf, sizeof(buf));
+			ip = buf;
+		}
+	}
+	close(s);
+	return ip == "0.0.0.0" ? "" : ip;
+}
+
+std::string StatusJson()
+{
+	const Config c = Cfg();
+	const std::string lan = LanAddress();
+	std::string j = "{\"ok\":true";
+	j += ",\"version\":" + JStr(GENPLUS_PS5_VERSION);
+	j += ",\"photos\":" + std::to_string(g_photos.load());
+	j += ",\"videos\":" + std::to_string(g_videos.load());
+	j += ",\"saves\":" + std::to_string(g_saves.load());
+	j += ",\"sent\":" + std::to_string(g_sent.load());
+	j += ",\"web\":" + std::string(g_web_up.load() ? "true" : "false");
+	j += ",\"url_base\":" + JStr(lan.empty() ? "" : "http://" + lan + ":" + std::to_string(kWebPort));
+	j += ",\"job\":" + JobJson();
+	j += ",\"webdav\":{\"url\":" + JStr(c.webdav_url) + ",\"dir\":" + JStr(c.webdav_dir) +
+		 ",\"user\":" + JStr(c.webdav_user) + ",\"pass_set\":" + (c.webdav_pass.empty() ? "false" : "true") + "}";
+	j += ",\"telegram\":{\"chat\":" + JStr(c.tg_chat) + ",\"token_set\":" + (c.tg_token.empty() ? "false" : "true") +
+		 ",\"api\":" + JStr(c.tg_api) + ",\"proxy\":" + JStr(c.tg_proxy) + "}";
+	j += ",\"auth\":{\"user\":" + JStr(c.auth_user) + ",\"pass_set\":" + (c.auth_pass.empty() ? "false" : "true") + "}";
+	j += ",\"insecure_tls\":" + std::string(c.insecure_tls ? "true" : "false");
+	j += "}";
+	return j;
+}
+
+const char* HttpReason(int code)
+{
+	switch (code)
+	{
+		case 200: return "OK";
+		case 206: return "Partial Content";
+		case 400: return "Bad Request";
+		case 401: return "Unauthorized";
+		case 403: return "Forbidden";
+		case 404: return "Not Found";
+		case 405: return "Method Not Allowed";
+		case 408: return "Request Timeout";
+		case 409: return "Conflict";
+		case 411: return "Length Required";
+		case 413: return "Payload Too Large";
+		case 416: return "Range Not Satisfiable";
+		case 431: return "Request Header Fields Too Large";
+		case 500: return "Internal Server Error";
+		case 503: return "Service Unavailable";
+		default: return "Error";
+	}
+}
+
+int SendFlags()
+{
+#ifdef MSG_NOSIGNAL
+	return MSG_NOSIGNAL;
+#else
+	return 0;
+#endif
+}
+
+bool SendAll(int fd, const void* p, size_t n)
+{
+	const char* b = static_cast<const char*>(p);
+	while (n)
+	{
+		const ssize_t w = send(fd, b, n, SendFlags());
+		if (w <= 0)
+			return false;
+		b += w;
+		n -= size_t(w);
+	}
+	return true;
+}
+
+void NoSigPipe(int fd)
+{
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+	(void)fd;
+#endif
+}
+
+struct HttpReq
+{
+	std::string method, target, path, query, version;
+	std::map<std::string, std::string> headers;
+	std::string body;
+};
+
+std::string UrlDecode(const std::string& s, bool plusAsSpace)
+{
+	std::string t = s;
+	if (plusAsSpace)
+		for (char& c : t)
+			if (c == '+')
+				c = ' ';
+	return PercentDecode(t);
+}
+
+std::string Base64Decode(const std::string& in)
+{
+	auto val = [](unsigned char c) -> int {
+		if (c >= 'A' && c <= 'Z')
+			return c - 'A';
+		if (c >= 'a' && c <= 'z')
+			return c - 'a' + 26;
+		if (c >= '0' && c <= '9')
+			return c - '0' + 52;
+		if (c == '+')
+			return 62;
+		if (c == '/')
+			return 63;
+		return -1;
+	};
+	std::string out;
+	int acc = 0, bits = -8;
+	for (unsigned char c : in)
+	{
+		if (c == '=')
+			break;
+		if (isspace(c))
+			continue;
+		const int v = val(c);
+		if (v < 0)
+			continue;
+		acc = (acc << 6) | v;
+		bits += 6;
+		if (bits >= 0)
+		{
+			out += char((acc >> bits) & 0xFF);
+			bits -= 8;
+		}
+	}
+	return out;
+}
+
+bool SameStr(const std::string& a, const std::string& b)
+{
+	if (a.size() != b.size())
+		return false;
+	unsigned char d = 0;
+	for (size_t i = 0; i < a.size(); i++)
+		d |= uint8_t(a[i] ^ b[i]);
+	return d == 0;
+}
+
+const size_t kMaxBody = 4 * 1024 * 1024;
+
+bool ReadHttpRequest(int fd, HttpReq& req, int& errCode, std::string& errMsg)
+{
+	errCode = 0;
+	errMsg.clear();
+	std::string data;
+	char buf[8192];
+	size_t headEnd = std::string::npos;
+	while (headEnd == std::string::npos)
+	{
+		if (data.size() > 64 * 1024)
+		{
+			errCode = 431;
+			errMsg = "请求头过大";
+			return false;
+		}
+		const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		if (n <= 0)
+		{
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			{
+				errCode = 408;
+				errMsg = "请求超时";
+			}
+			return false;
+		}
+		data.append(buf, size_t(n));
+		headEnd = data.find("\r\n\r\n");
+	}
+	if (headEnd > 64 * 1024)
+	{
+		errCode = 431;
+		errMsg = "请求头过大";
+		return false;
+	}
+	const std::string head = data.substr(0, headEnd);
+	std::string rest = data.substr(headEnd + 4);
+	std::vector<std::string> lines;
+	size_t l0 = 0;
+	for (;;)
+	{
+		const size_t nl = head.find("\r\n", l0);
+		if (nl == std::string::npos)
+		{
+			lines.push_back(head.substr(l0));
+			break;
+		}
+		lines.push_back(head.substr(l0, nl - l0));
+		l0 = nl + 2;
+	}
+	if (lines.empty())
+	{
+		errCode = 400;
+		errMsg = "空请求";
+		return false;
+	}
+	{
+		std::istringstream iss(lines[0]);
+		if (!(iss >> req.method >> req.target >> req.version))
+		{
+			errCode = 400;
+			errMsg = "请求行无效";
+			return false;
+		}
+		req.method = [&] {
+			std::string m = req.method;
+			for (char& c : m)
+				c = char(toupper(uint8_t(c)));
+			return m;
+		}();
+	}
+	if (req.version.rfind("HTTP/", 0) != 0)
+	{
+		errCode = 400;
+		errMsg = "协议版本无效";
+		return false;
+	}
+	for (size_t i = 1; i < lines.size(); i++)
+	{
+		const size_t colon = lines[i].find(':');
+		if (colon == std::string::npos)
+			continue;
+		const std::string k = Lower(Trim(lines[i].substr(0, colon)));
+		const std::string v = Trim(lines[i].substr(colon + 1));
+		if (!k.empty())
+			req.headers[k] = v;
+	}
+	{
+		const auto te = req.headers.find("transfer-encoding");
+		if (te != req.headers.end() && Lower(te->second) != "identity")
+		{
+			errCode = 411;
+			errMsg = "请提供 Content-Length";
+			return false;
+		}
+	}
+	size_t contentLength = 0;
+	{
+		const auto cl = req.headers.find("content-length");
+		if (cl != req.headers.end())
+		{
+			char* end = nullptr;
+			errno = 0;
+			const long long v = strtoll(cl->second.c_str(), &end, 10);
+			if (errno != 0 || end == cl->second.c_str() || *end != 0 || v < 0)
+			{
+				errCode = 400;
+				errMsg = "Content-Length 无效";
+				return false;
+			}
+			if (static_cast<unsigned long long>(v) > kMaxBody)
+			{
+				errCode = 413;
+				errMsg = "请求体过大（上限 4MB）";
+				return false;
+			}
+			contentLength = size_t(v);
+		}
+	}
+	{
+		const auto ex = req.headers.find("expect");
+		if (ex != req.headers.end() && Lower(ex->second).find("100-continue") != std::string::npos)
+			SendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+	}
+	while (rest.size() < contentLength)
+	{
+		const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		if (n <= 0)
+			return false;
+		rest.append(buf, size_t(n));
+	}
+	req.body = rest.substr(0, contentLength);
+	std::string target = req.target;
+	{
+		const size_t q = target.find('?');
+		if (q != std::string::npos)
+		{
+			req.query = target.substr(q + 1);
+			target = target.substr(0, q);
+		}
+		if (target.empty() || target[0] != '/')
+		{
+			errCode = 400;
+			errMsg = "请求路径无效";
+			return false;
+		}
+		req.path = UrlDecode(target, false);
+	}
+	return true;
+}
+
+bool SendResponse(int fd, int code, const char* type, const std::string& body, const std::string& extra = "",
+	bool noStore = true, bool sendBody = true)
+{
+	char head[1024];
+	const int n = snprintf(head, sizeof(head),
+		"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: %s\r\n"
+		"X-Content-Type-Options: nosniff\r\nConnection: close\r\n%s\r\n",
+		code, HttpReason(code), type, body.size(), noStore ? "no-store" : "private, max-age=600", extra.c_str());
+	if (n <= 0 || size_t(n) >= sizeof(head))
+		return false;
+	return SendAll(fd, head, size_t(n)) && (!sendBody || SendAll(fd, body.data(), body.size()));
+}
+
+void SendJson(int fd, int code, const std::string& json)
+{
+	SendResponse(fd, code, "application/json; charset=utf-8", json);
+}
+
+std::string ApiError(const std::string& message)
+{
+	return "{\"ok\":false,\"error\":" + JStr(message) + "}";
+}
+
+std::string ApiOk(const std::string& message)
+{
+	return "{\"ok\":true,\"message\":" + JStr(message) + "}";
+}
+
+using FormFields = std::vector<std::pair<std::string, std::string>>;
+
+FormFields ParseForm(const std::string& body)
+{
+	FormFields out;
+	size_t a = 0;
+	while (a <= body.size())
+	{
+		size_t b = body.find('&', a);
+		if (b == std::string::npos)
+			b = body.size();
+		const std::string part = body.substr(a, b - a);
+		if (!part.empty())
+		{
+			const size_t eq = part.find('=');
+			if (eq == std::string::npos)
+				out.emplace_back(UrlDecode(part, true), "");
+			else
+				out.emplace_back(UrlDecode(part.substr(0, eq), true), UrlDecode(part.substr(eq + 1), true));
+		}
+		if (b == body.size())
+			break;
+		a = b + 1;
+	}
+	return out;
+}
+
+const std::string* FormFirst(const FormFields& f, const char* key)
+{
+	for (const auto& kv : f)
+		if (kv.first == key)
+			return &kv.second;
+	return nullptr;
+}
+
+bool FormHas(const FormFields& f, const char* key)
+{
+	return FormFirst(f, key) != nullptr;
+}
+
+std::vector<std::string> FormAll(const FormFields& f, const char* key)
+{
+	std::vector<std::string> out;
+	for (const auto& kv : f)
+		if (kv.first == key)
+			out.push_back(kv.second);
+	return out;
+}
+
+bool ValidRelDir(const std::string& dir)
+{
+	if (dir.empty())
+		return true;
+	size_t a = 0;
+	while (a <= dir.size())
+	{
+		size_t b = dir.find('/', a);
+		if (b == std::string::npos)
+			b = dir.size();
+		const std::string seg = dir.substr(a, b - a);
+		if (seg.empty() || seg == "." || seg == "..")
+			return false;
+		for (unsigned char c : seg)
+			if (c < 0x20 || c == '\\')
+				return false;
+		if (b == dir.size())
+			break;
+		a = b + 1;
+	}
+	return true;
+}
+
+bool AuthOk(const HttpReq& req, const Config& c)
+{
+	if (c.auth_pass.empty())
+		return true;
+	const auto it = req.headers.find("authorization");
+	if (it == req.headers.end())
+		return false;
+	const std::string h = Trim(it->second);
+	if (h.size() < 6 || Lower(h.substr(0, 6)) != "basic ")
+		return false;
+	const std::string got = Base64Decode(Trim(h.substr(6)));
+	const std::string want = (c.auth_user.empty() ? std::string("admin") : c.auth_user) + ":" + c.auth_pass;
+	return SameStr(got, want);
+}
+
+std::string MimeFor(const std::string& name)
+{
+	if (Ext(name, {".jpg", ".jpeg"}))
+		return "image/jpeg";
+	if (Ext(name, {".png"}))
+		return "image/png";
+	if (Ext(name, {".webp"}))
+		return "image/webp";
+	if (Ext(name, {".mp4"}))
+		return "video/mp4";
+	if (Ext(name, {".webm"}))
+		return "video/webm";
+	return "application/octet-stream";
+}
+
+bool IsMediaName(const std::string& name)
+{
+	return Ext(name, {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".webm"});
+}
+
+bool ParseRange(const std::string& header, long long size, long long& from, long long& to)
+{
+	const std::string h = Trim(header);
+	if (h.rfind("bytes=", 0) != 0 || size <= 0)
+		return false;
+	const std::string spec = Trim(h.substr(6));
+	if (spec.empty() || spec.find(',') != std::string::npos)
+		return false;
+	const size_t dash = spec.find('-');
+	if (dash == std::string::npos)
+		return false;
+	const std::string a = Trim(spec.substr(0, dash)), b = Trim(spec.substr(dash + 1));
+	char* end = nullptr;
+	if (a.empty())
+	{
+		if (b.empty())
+			return false;
+		errno = 0;
+		const long long suffix = strtoll(b.c_str(), &end, 10);
+		if (errno != 0 || end == b.c_str() || *end != 0 || suffix <= 0)
+			return false;
+		from = std::max<long long>(0, size - suffix);
+		to = size - 1;
+		return true;
+	}
+	errno = 0;
+	from = strtoll(a.c_str(), &end, 10);
+	if (errno != 0 || end == a.c_str() || *end != 0 || from < 0)
+		return false;
+	if (b.empty())
+		to = size - 1;
+	else
+	{
+		errno = 0;
+		to = strtoll(b.c_str(), &end, 10);
+		if (errno != 0 || end == b.c_str() || *end != 0 || to < 0)
+			return false;
+		if (to >= size)
+			to = size - 1;
+	}
+	return from < size && from <= to;
+}
+
+void SendRangeNotSatisfiable(int fd, long long size)
+{
+	char head[256];
+	const int n = snprintf(head, sizeof(head),
+		"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\n"
+		"Connection: close\r\n\r\n", size);
+	if (n > 0)
+		SendAll(fd, head, size_t(n));
+}
+
+bool SendFileReq(int fd, const HttpReq& req, const std::string& path, const std::string& cache)
+{
+	const int f = open(path.c_str(), O_RDONLY);
+	if (f < 0)
+	{
+		SendJson(fd, 404, ApiError("文件不存在"));
+		return false;
+	}
+	struct stat st;
+	if (fstat(f, &st) != 0 || !S_ISREG(st.st_mode))
+	{
+		close(f);
+		SendJson(fd, 404, ApiError("文件不存在"));
+		return false;
+	}
+	const long long size = st.st_size;
+	long long from = 0, to = size > 0 ? size - 1 : 0;
+	bool partial = false;
+	const auto rh = req.headers.find("range");
+	if (rh != req.headers.end() && !Trim(rh->second).empty())
+	{
+		if (!ParseRange(rh->second, size, from, to))
+		{
+			close(f);
+			SendRangeNotSatisfiable(fd, size);
+			return false;
+		}
+		partial = true;
+	}
+	const long long length = size > 0 ? to - from + 1 : 0;
+	const std::string mime = MimeFor(path);
+	char head[1024];
+	int n = snprintf(head, sizeof(head),
+		"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lld\r\nAccept-Ranges: bytes\r\n"
+		"Cache-Control: %s\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+		partial ? 206 : 200, HttpReason(partial ? 206 : 200), mime.c_str(), length, cache.c_str());
+	if (partial)
+		n += snprintf(head + n, sizeof(head) - size_t(n), "Content-Range: bytes %lld-%lld/%lld\r\n", from, to, size);
+	n += snprintf(head + n, sizeof(head) - size_t(n), "\r\n");
+	bool ok = n > 0 && SendAll(fd, head, size_t(n));
+	if (ok && req.method != "HEAD" && length > 0)
+	{
+		char buf[64 * 1024];
+		long long left = length, off = from;
+		while (left > 0)
+		{
+			const size_t want = size_t(std::min<long long>(left, sizeof(buf)));
+			const ssize_t r = pread(f, buf, want, off_t(off));
+			if (r <= 0)
+			{
+				ok = false;
+				break;
+			}
+			if (!SendAll(fd, buf, size_t(r)))
+			{
+				ok = false;
+				break;
+			}
+			off += r;
+			left -= r;
+		}
+	}
+	close(f);
+	return ok;
+}
+
+void SaveSettingsFromForm(const FormFields& f, std::string& err)
+{
+	Config old = Cfg();
+	Config nc = old;
+	if (const std::string* v = FormFirst(f, "webdav_url"))
+	{
+		nc.webdav_url = Trim(*v);
+		if (!nc.webdav_url.empty() && !IsHttpUrl(nc.webdav_url))
+		{
+			err = "WebDAV 地址必须以 http:// 或 https:// 开头";
+			return;
+		}
+	}
+	if (const std::string* v = FormFirst(f, "webdav_dir"))
+	{
+		std::string dir = TrimSlashes(Trim(*v));
+		if (dir.empty())
+			dir = "PS5Vault";
+		if (!ValidRelDir(dir))
+		{
+			err = "网盘目录不能包含空段、.、.. 或反斜杠";
+			return;
+		}
+		nc.webdav_dir = dir;
+	}
+	if (const std::string* v = FormFirst(f, "webdav_user"))
+		nc.webdav_user = Trim(*v);
+	if (const std::string* v = FormFirst(f, "webdav_pass"))
+	{
+		if (!v->empty())
+			nc.webdav_pass = *v;
+	}
+	if (FormHas(f, "clear_webdav_pass"))
+		nc.webdav_pass.clear();
+	if (const std::string* v = FormFirst(f, "tg_token"))
+	{
+		const std::string token = Trim(*v);
+		if (!token.empty())
+		{
+			bool ok = token.size() <= 256;
+			for (unsigned char ch : token)
+				if (ch <= ' ' || ch == 0x7F)
+					ok = false;
+			if (!ok)
+			{
+				err = "Telegram 令牌格式无效";
+				return;
+			}
+			nc.tg_token = token;
+		}
+	}
+	if (FormHas(f, "clear_tg_token"))
+		nc.tg_token.clear();
+	if (const std::string* v = FormFirst(f, "tg_chat"))
+	{
+		const std::string chat = Trim(*v);
+		for (unsigned char ch : chat)
+			if (ch <= ' ' || ch == 0x7F)
+			{
+				err = "Chat ID 不能包含空白字符";
+				return;
+			}
+		nc.tg_chat = chat;
+	}
+	if (const std::string* v = FormFirst(f, "tg_api"))
+	{
+		const std::string api = Trim(*v);
+		if (!api.empty() && !IsHttpUrl(api))
+		{
+			err = "Telegram API 地址必须以 http:// 或 https:// 开头";
+			return;
+		}
+		nc.tg_api = api.empty() ? "https://api.telegram.org" : api;
+	}
+	if (const std::string* v = FormFirst(f, "tg_proxy"))
+	{
+		const std::string proxy = Trim(*v);
+		if (!proxy.empty() && proxy.find("://") == std::string::npos)
+		{
+			err = "Telegram 代理需要带协议，例如 http:// 或 socks5://";
+			return;
+		}
+		nc.tg_proxy = proxy;
+	}
+	if (const std::string* v = FormFirst(f, "auth_user"))
+		nc.auth_user = Trim(*v).empty() ? "admin" : Trim(*v);
+	if (const std::string* v = FormFirst(f, "auth_pass"))
+	{
+		if (!v->empty())
+			nc.auth_pass = *v;
+	}
+	if (FormHas(f, "clear_auth_pass"))
+		nc.auth_pass.clear();
+	nc.insecure_tls = FormHas(f, "insecure_tls");
+	if (!SaveConfig(nc, err))
+		return;
+	err.clear();
+}
+
+void HandlePost(int fd, const HttpReq& req, const FormFields& f)
+{
+	if (req.path == "/api/settings")
+	{
+		std::string err;
+		SaveSettingsFromForm(f, err);
+		if (!err.empty())
+			SendJson(fd, 200, ApiError(err));
+		else
+			SendJson(fd, 200, ApiOk("设置已保存"));
+		return;
+	}
+	if (req.path == "/api/test/webdav")
+	{
+		std::string msg;
+		const bool ok = TestWebDav(Cfg(), msg);
+		SendJson(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"message\":" + JStr(msg) + "}");
+		return;
+	}
+	if (req.path == "/api/test/telegram")
+	{
+		std::string msg;
+		const bool ok = TestTelegram(Cfg(), msg);
+		SendJson(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"message\":" + JStr(msg) + "}");
+		return;
+	}
+	if (req.path == "/api/backup/captures" || req.path == "/api/backup/saves" || req.path == "/api/telegram")
+	{
+		const std::vector<std::string> ids = FormAll(f, "ids");
+		if (ids.empty())
+		{
+			SendJson(fd, 200, ApiError("没有选择任何项目"));
+			return;
+		}
+		const std::string kind = req.path == "/api/backup/captures" ? "backup-captures"
+								 : req.path == "/api/backup/saves"   ? "backup-saves"
+																	 : "telegram";
+		std::string err;
+		if (!StartJob(kind, ids, err))
+			SendJson(fd, 200, ApiError(err));
+		else
+			SendJson(fd, 200, ApiOk(req.path == "/api/telegram" ? "已开始发送到 Telegram" : "已开始后台备份"));
+		return;
+	}
+	if (req.path == "/api/delete")
+	{
+		const std::vector<std::string> ids = FormAll(f, "ids");
+		if (ids.empty())
+		{
+			SendJson(fd, 200, ApiError("没有选择任何项目"));
+			return;
+		}
+		int deleted = 0, failed = 0;
+		std::vector<std::string> errors;
+		{
+			std::lock_guard<std::mutex> l(g_job_lock);
+			if (g_job.running)
+			{
+				SendJson(fd, 200, ApiError("后台任务进行中，请等待完成后再删除"));
+				return;
+			}
+			for (const std::string& id : ids)
+			{
+				const std::string name = BaseName(id);
+				if (!SafeId(id) || !IsMediaName(name))
+				{
+					failed++;
+					if (errors.size() < 20)
+						errors.push_back("无效项目: " + id);
+					continue;
+				}
+				const std::string path = FilePath(id);
+				struct stat st;
+				if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+				{
+					failed++;
+					if (errors.size() < 20)
+						errors.push_back("文件不存在: " + name);
+					continue;
+				}
+				if (unlink(path.c_str()) != 0)
+				{
+					failed++;
+					if (errors.size() < 20)
+						errors.push_back("删除失败: " + name + ": " + strerror(errno));
+					continue;
+				}
+				const std::string thumb = AvRoot() + "/thumbnails/" + AvPath(id);
+				unlink((thumb + ".jpg").c_str());
+				unlink((thumb + ".jpeg").c_str());
+				deleted++;
+			}
+			if (deleted > 0)
+				ScanCaps();
+		}
+		std::string j = "{\"ok\":";
+		j += failed == 0 ? "true" : "false";
+		j += ",\"deleted\":" + std::to_string(deleted) + ",\"failed\":" + std::to_string(failed) + ",\"errors\":[";
+		for (size_t i = 0; i < errors.size(); i++)
+		{
+			if (i)
+				j += ",";
+			j += JStr(errors[i]);
+		}
+		j += "],\"message\":" + JStr(deleted ? "已删除 " + std::to_string(deleted) + " 个文件" : "没有文件被删除") + "}";
+		SendJson(fd, 200, j);
+		return;
+	}
+	SendJson(fd, 404, ApiError("接口不存在"));
+}
+
+void HandleRequest(int fd, const HttpReq& req)
+{
+	const Config c = Cfg();
+	if (!c.auth_pass.empty() && !AuthOk(req, c))
+	{
+		SendResponse(fd, 401, "application/json; charset=utf-8",
+			"{\"ok\":false,\"error\":\"需要登录\"}",
+			"WWW-Authenticate: Basic realm=\"PS5 Vault\", charset=\"UTF-8\"\r\n");
+		return;
+	}
+	const bool get = req.method == "GET" || req.method == "HEAD";
+	if (!get && req.method != "POST")
+	{
+		SendJson(fd, 405, ApiError("不支持的请求方法"));
+		return;
+	}
+	if (req.method == "POST")
+	{
+		const auto act = req.headers.find("x-vault-action");
+		if (act == req.headers.end() || act->second != "1")
+		{
+			SendJson(fd, 403, ApiError("缺少操作标识"));
+			return;
+		}
+		HandlePost(fd, req, ParseForm(req.body));
+		return;
+	}
+	if (req.path == "/" || req.path == "/index.html")
+	{
+		SendResponse(fd, 200, "text/html; charset=utf-8", std::string(kPage), "", true, req.method != "HEAD");
+		return;
+	}
+	if (req.method == "GET")
+	{
+		if (req.path == "/api/captures")
+		{
+			SendJson(fd, 200, BuildCapturesJson(ScanCaps()));
+			return;
+		}
+		if (req.path == "/api/saves")
+		{
+			SendJson(fd, 200, BuildSavesJson(ScanSaves()));
+			return;
+		}
+		if (req.path == "/api/status")
+		{
+			SendJson(fd, 200, StatusJson());
+			return;
+		}
+		if (req.path == "/api/job")
+		{
+			SendJson(fd, 200, JobJson());
+			return;
+		}
+		if (req.path.rfind("/f/", 0) == 0)
+		{
+			const std::string id = req.path.substr(3);
+			if (!SafeId(id) || !IsMediaName(BaseName(id)))
+			{
+				SendJson(fd, 404, ApiError("文件不存在"));
+				return;
+			}
+			SendFileReq(fd, req, FilePath(id), "private, max-age=600");
+			return;
+		}
+		if (req.path.rfind("/t/", 0) == 0)
+		{
+			const std::string id = req.path.substr(3);
+			if (!SafeId(id))
+			{
+				SendJson(fd, 404, ApiError("缩略图不存在"));
+				return;
+			}
+			std::string thumb;
+			if (ThumbExists(id, &thumb))
+				SendFileReq(fd, req, thumb, "private, max-age=3600");
+			else if (id.rfind("photo/", 0) == 0)
+				SendFileReq(fd, req, FilePath(id), "private, max-age=3600");
+			else
+				SendJson(fd, 404, ApiError("缩略图不存在"));
+			return;
+		}
+		if (req.path.rfind("/icon/", 0) == 0)
+		{
+			const std::string tid = req.path.substr(6);
+			if (!IsValidTid(tid) || !OrbisIsFile(IconPath(tid)))
+			{
+				SendJson(fd, 404, ApiError("图标不存在"));
+				return;
+			}
+			SendFileReq(fd, req, IconPath(tid), "private, max-age=3600");
+			return;
+		}
+	}
+	SendJson(fd, 404, ApiError("页面不存在"));
+}
+
+std::atomic<int> g_conns{0};
+const int kMaxConns = 32;
+
+void* ConnThread(void* p)
+{
+	const int fd = int(intptr_t(p));
+	timeval rtv = {30, 0}, stv = {120, 0};
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+	NoSigPipe(fd);
+	int errCode = 0;
+	std::string errMsg;
+	HttpReq req;
+	try
+	{
+		if (ReadHttpRequest(fd, req, errCode, errMsg))
+			HandleRequest(fd, req);
+		else if (errCode)
+			SendJson(fd, errCode, ApiError(errMsg));
+	}
+	catch (...)
+	{
+		SendJson(fd, 500, ApiError("服务器内部错误"));
+	}
+	close(fd);
+	g_conns--;
+	return nullptr;
+}
+
+std::mutex g_web_start_lock;
+bool g_web_started = false;
+
+void* WebThread(void*)
+{
+	for (;;)
+	{
+		const int s = socket(AF_INET, SOCK_STREAM, 0);
+		if (s < 0)
+		{
+			g_web_up = false;
+			sleep(3);
+			continue;
+		}
+		int one = 1;
+		setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		sockaddr_in a = {};
+		a.sin_family = AF_INET;
+		a.sin_port = htons(kWebPort);
+		a.sin_addr.s_addr = htonl(INADDR_ANY);
+		if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(s, 16) != 0)
+		{
+			OrbisLog("[vault] web port %d: %s", kWebPort, strerror(errno));
+			g_web_up = false;
+			close(s);
+			sleep(3);
+			continue;
+		}
+		g_listen = s;
+		g_web_up = true;
+		{
+			const std::string ip = LanAddress();
+			OrbisLog("[vault] web UI listening on http://%s:%d", ip.empty() ? "-" : ip.c_str(), kWebPort);
+		}
+		for (;;)
+		{
+			const int c = accept(s, nullptr, nullptr);
+			if (c < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				usleep(100000);
+				continue;
+			}
+			if (g_conns.fetch_add(1) >= kMaxConns)
+			{
+				g_conns--;
+				SendAll(c, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 72);
+				close(c);
+				continue;
+			}
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setstacksize(&attr, 1024 * 1024);
+			pthread_t t;
+			const int rc = pthread_create(&t, &attr, ConnThread, reinterpret_cast<void*>(intptr_t(c)));
+			pthread_attr_destroy(&attr);
+			if (rc != 0)
+			{
+				g_conns--;
+				close(c);
+			}
+			else
+				pthread_detach(t);
+		}
+	}
+}
+
+void EnsureWebStart()
+{
+	std::lock_guard<std::mutex> l(g_web_start_lock);
+	if (g_web_started)
+		return;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+	pthread_t t;
+	const int rc = pthread_create(&t, &attr, WebThread, nullptr);
+	pthread_attr_destroy(&attr);
+	if (rc == 0)
+	{
+		pthread_detach(t);
+		g_web_started = true;
+	}
+	else
+		OrbisLog("[vault] cannot start web thread: %s", strerror(rc));
+}
+
+void* ScanThread(void*)
+{
+	for (;;)
+	{
+		ScanCaps();
+		ScanSaves();
+		sleep(10);
+	}
+}
+
+void* ControlThread(void*)
+{
+	const int s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0)
+		return nullptr;
+	int one = 1;
+	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	sockaddr_in a = {};
+	a.sin_family = AF_INET;
+	a.sin_port = htons(kControlPort);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(s, 1) != 0)
+	{
+		OrbisLog("[vault] control port %d: %s (another helper serves it)", kControlPort, strerror(errno));
+		close(s);
+		return nullptr;
+	}
+	for (;;)
+	{
+		const int c = accept(s, nullptr, nullptr);
+		if (c < 0)
+		{
+			usleep(200000);
+			continue;
+		}
+		NoSigPipe(c);
+		timeval stv = {10, 0};
+		setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+		OrbisLog("[vault] the app connected");
+		ScanCaps();
+		ScanSaves();
+		for (;;)
+		{
+			char line[256];
+			const std::string ip = LanAddress();
+			const int n = snprintf(line, sizeof(line),
+				"IP %s PORT %d PHOTOS %d VIDEOS %d SENT %u WEB %d SAVES %d\n", ip.empty() ? "-" : ip.c_str(), kWebPort,
+				g_photos.load(), g_videos.load(), g_sent.load(), g_web_up.load() ? 1 : 0, g_saves.load());
+			if (n <= 0 || !SendAll(c, line, size_t(n)))
+				break;
+			sleep(1);
+		}
+		close(c);
+		OrbisLog("[vault] the app closed (web stays available)");
+	}
+}
+} // namespace
+} // namespace captures
+
+namespace captures
+{
+void StartServer()
+{
+	static std::once_flag once;
+	std::call_once(once, [] {
+		OrbisPathsInit();
+		OrbisMkdirs(OrbisRoot());
+		curl_global_init(CURL_GLOBAL_DEFAULT);
+		EnsureCa();
+		EnsureConfig();
+		EnsureWebStart();
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+		pthread_t t;
+		if (pthread_create(&t, &attr, ScanThread, nullptr) == 0)
+			pthread_detach(t);
+		else
+			OrbisLog("[vault] cannot start scan thread");
+		pthread_attr_setstacksize(&attr, 512 * 1024);
+		if (pthread_create(&t, &attr, ControlThread, nullptr) == 0)
+			pthread_detach(t);
+		else
+			OrbisLog("[vault] cannot start control thread");
+		pthread_attr_destroy(&attr);
+	});
+}
+} // namespace captures

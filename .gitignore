@@ -1,0 +1,10 @@
+build/
+proto/native/build/
+*.o
+*.d
+release/
+deps/prefix/
+deps/src/
+deps/stub/
+.tmp/
+*.log
