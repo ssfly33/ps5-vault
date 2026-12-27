@@ -17,6 +17,8 @@ VERSION ?= 1.0.0
 TITLE_ID ?= PPSA99188
 APP_OUT := build/app/$(TITLE_ID)
 
+.DEFAULT_GOAL := all
+
 # the app (eboot.bin)
 APP_SRC := coreorbis/main-captures.cpp \
 	coreorbis/orbis-shims/orbis_paths.cpp coreorbis/orbis-shims/ProsperoNotify.cpp \
