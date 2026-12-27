@@ -56,11 +56,13 @@ const char kPage[] =
 	;
 
 // ---- folders -------------------------------------------------------------------------------------------------
+#ifdef VAULT_HOST_TEST
 std::string Env(const char* name)
 {
 	const char* v = getenv(name);
 	return v && *v ? std::string(v) : std::string();
 }
+#endif
 
 const std::string& AvRoot()
 {
@@ -100,17 +102,6 @@ std::string Trim(const std::string& s)
 	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
 		b--;
 	return s.substr(a, b - a);
-}
-
-bool EndsWith(const std::string& s, const char* suffix)
-{
-	const size_t n = strlen(suffix);
-	if (s.size() < n)
-		return false;
-	for (size_t i = 0; i < n; i++)
-		if (tolower(uint8_t(s[s.size() - n + i])) != tolower(uint8_t(suffix[i])))
-			return false;
-	return true;
 }
 
 std::string Lower(std::string s)
@@ -377,16 +368,6 @@ std::string AvPath(const std::string& id)
 std::string FilePath(const std::string& id)
 {
 	return AvRoot() + "/" + AvPath(id);
-}
-
-std::string SendPath(const std::string& id)
-{
-	return FilePath(id);
-}
-
-std::string ThumbPath(const std::string& id)
-{
-	return AvRoot() + "/thumbnails/" + AvPath(id) + ".jpg";
 }
 
 bool ThumbExists(const std::string& id, std::string* out = nullptr)
