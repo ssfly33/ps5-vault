@@ -16,6 +16,32 @@ env:
   LLD: ld.lld-18
 
 jobs:
+  host-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 libcurl4-openssl-dev ca-certificates
+          clang++-18 --version
+
+      - name: Build host test server
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          clang++-18 -std=c++17 -O1 -g -pthread -DVAULT_HOST_TEST \
+            -DGENPLUS_PS5_VERSION='"1.0.0"' \
+            -Icoreorbis/include-orbis -Icoreorbis/orbis-shims -Itests \
+            coreorbis/orbis-shims/VaultServer.cpp tests/vault_host_shim.cpp tests/host_server.cpp \
+            -lcurl -o build/vault_host_server
+
+      - name: Run API end-to-end tests
+        run: |
+          set -euo pipefail
+          python3 tests/host_e2e_test.py
+
   build:
     runs-on: ubuntu-24.04
     steps:

@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""End-to-end test for VaultServer on Linux.
+
+Starts the real server threads (compiled with VAULT_HOST_TEST), two loopback mock
+services (WebDAV + Telegram Bot API), and drives the same HTTP API the web page uses.
+"""
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from email import policy
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+SERVER_BIN = ROOT / "build" / "vault_host_server"
+VAULT = "http://127.0.0.1:8090"
+
+WD_PORT = 18080
+WD_URL = f"http://127.0.0.1:{WD_PORT}/dav"
+WD_USER = "vault"
+WD_PASS = "s3cret-dav"
+
+TG_PORT = 18081
+TG_API = f"http://127.0.0.1:{TG_PORT}"
+TG_TOKEN = "123456:TESTTOKEN"
+TG_CHAT = "-1001234567890"
+
+ADMIN_USER = "admin"
+ADMIN_PASS = "adminpw"
+ADMIN = (ADMIN_USER, ADMIN_PASS)
+BASE_REMOTE = "PS5Vault"
+
+WD_LOCK = threading.Lock()
+WD_DIRS = {""}
+WD_FILES = {}
+WD_LOG = []
+
+TG_LOCK = threading.Lock()
+TG_LOG = []
+TG_UPLOADS = []
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+def eq(actual, expected, msg):
+    if actual != expected:
+        raise AssertionError(f"{msg}: expected {expected!r}, got {actual!r}")
+
+
+def href_for(rel, is_dir):
+    href = "/dav"
+    for part in (rel.split("/") if rel else []):
+        href += "/" + urllib.parse.quote(part, safe="")
+    return href + ("/" if is_dir else "")
+
+
+def xml_response(rel, children_dirs, children_files):
+    parts = ['<?xml version="1.0" encoding="utf-8"?>', '<D:multistatus xmlns:D="DAV:">']
+
+    def add(name, is_dir, size=None):
+        props = "<D:resourcetype>" + ("<D:collection/>" if is_dir else "") + "</D:resourcetype>"
+        if not is_dir:
+            props += f"<D:getcontentlength>{size}</D:getcontentlength>"
+        parts.append(
+            f"<D:response><D:href>{escape(href_for(name, is_dir))}</D:href>"
+            f"<D:propstat><D:prop>{props}</D:prop>"
+            "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        )
+
+    add(rel, True)
+    for d in sorted(children_dirs):
+        add(d, True)
+    for f in sorted(children_files):
+        add(f, False, len(WD_FILES[f]))
+    parts.append("</D:multistatus>")
+    return "".join(parts).encode("utf-8")
+
+
+class WebDavHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body=b"", ctype=None, extra=None):
+        self.send_response(code)
+        if ctype:
+            self.send_header("Content-Type", ctype)
+        if extra:
+            self.send_header("WWW-Authenticate", extra)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n:
+            return self.rfile.read(n)
+        return b""
+
+    def _auth(self):
+        expected = "Basic " + base64.b64encode(f"{WD_USER}:{WD_PASS}".encode()).decode()
+        if self.headers.get("Authorization", "") != expected:
+            self._send(401, b"auth required", "text/plain", 'Basic realm="MockDAV"')
+            return False
+        return True
+
+    def _rel(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/dav":
+            raw = ""
+        elif path.startswith("/dav/"):
+            raw = path[len("/dav/"):]
+        else:
+            return None
+        return urllib.parse.unquote(raw.rstrip("/"))
+
+    def do_PROPFIND(self):
+        self._body()
+        if not self._auth():
+            return
+        rel = self._rel()
+        if rel is None:
+            self._send(404)
+            return
+        with WD_LOCK:
+            if rel not in WD_DIRS:
+                self._send(404, b"not found", "text/plain")
+                return
+            prefix = rel + "/" if rel else ""
+            dirs = {d for d in WD_DIRS if d and d.startswith(prefix) and "/" not in d[len(prefix):]}
+            files = set()
+            for f in WD_FILES:
+                if f.startswith(prefix) and "/" not in f[len(prefix):]:
+                    files.add(f)
+            body = xml_response(rel, dirs, files)
+        self._send(207, body, "application/xml; charset=utf-8")
+
+    def do_MKCOL(self):
+        self._body()
+        if not self._auth():
+            return
+        rel = self._rel()
+        if not rel:
+            self._send(405)
+            return
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        with WD_LOCK:
+            WD_LOG.append(("MKCOL", rel, 0))
+            if rel in WD_DIRS or rel in WD_FILES:
+                self._send(405, b"exists", "text/plain")
+                return
+            if parent not in WD_DIRS:
+                self._send(409, b"parent missing", "text/plain")
+                return
+            WD_DIRS.add(rel)
+        self._send(201)
+
+    def do_PUT(self):
+        body = self._body()
+        if not self._auth():
+            return
+        rel = self._rel()
+        if not rel:
+            self._send(405)
+            return
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        with WD_LOCK:
+            if parent not in WD_DIRS:
+                self._send(409, b"parent missing", "text/plain")
+                return
+            if rel in WD_DIRS:
+                self._send(405, b"is a directory", "text/plain")
+                return
+            WD_FILES[rel] = body
+            WD_LOG.append(("PUT", rel, len(body)))
+        self._send(201)
+
+    def do_DELETE(self):
+        self._body()
+        if not self._auth():
+            return
+        rel = self._rel()
+        with WD_LOCK:
+            WD_LOG.append(("DELETE", rel, 0))
+            if rel in WD_FILES:
+                del WD_FILES[rel]
+            elif rel in WD_DIRS and rel:
+                for d in list(WD_DIRS):
+                    if d == rel or d.startswith(rel + "/"):
+                        WD_DIRS.discard(d)
+                for f in list(WD_FILES):
+                    if f.startswith(rel + "/"):
+                        del WD_FILES[f]
+            else:
+                self._send(404, b"not found", "text/plain")
+                return
+        self._send(204)
+
+    def do_GET(self):
+        self._body()
+        if not self._auth():
+            return
+        rel = self._rel()
+        with WD_LOCK:
+            data = WD_FILES.get(rel)
+            isdir = rel in WD_DIRS
+        if data is None:
+            self._send(200, b"dir", "text/plain") if isdir else self._send(404, b"not found", "text/plain")
+        else:
+            self._send(200, data, "application/octet-stream")
+
+
+class TelegramHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(body)
+
+    def _method(self):
+        path = urllib.parse.urlsplit(self.path).path
+        prefix = "/bot" + TG_TOKEN + "/"
+        if not path.startswith(prefix):
+            return None
+        return path[len(prefix):]
+
+    def do_GET(self):
+        method = self._method()
+        if method not in ("getMe", "getChat"):
+            self._send(404, {"ok": False, "description": "not found"})
+            return
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        with TG_LOCK:
+            TG_LOG.append({"method": method, "query": query})
+        if method == "getMe":
+            self._send(200, {"ok": True, "result": {
+                "id": 1, "is_bot": True, "first_name": "Vault Test", "username": "vault_test_bot"}})
+        else:
+            self._send(200, {"ok": True, "result": {
+                "id": int(query.get("chat_id", ["0"])[0]), "type": "supergroup", "title": "Vault Test Chat"}})
+
+    def do_POST(self):
+        method = self._method()
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(n) if n else b""
+        if method not in ("sendPhoto", "sendVideo", "sendDocument"):
+            self._send(404, {"ok": False, "description": "not found"})
+            return
+        ctype = self.headers.get("Content-Type", "")
+        raw = b"Content-Type: " + ctype.encode("utf-8") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
+        msg = BytesParser(policy=policy.default).parsebytes(raw)
+        fields = {}
+        file_info = None
+        for part in msg.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if filename is not None:
+                file_info = {"field": name, "filename": filename, "data": payload, "size": len(payload)}
+            else:
+                fields[name] = payload.decode("utf-8", "replace")
+        rec = {"method": method, "fields": fields, "file": file_info}
+        with TG_LOCK:
+            TG_UPLOADS.append(rec)
+            TG_LOG.append(rec)
+            msg_id = len(TG_UPLOADS)
+        self._send(200, {"ok": True, "result": {"message_id": msg_id}})
+
+
+def raw_request(method, path, form=None, auth=ADMIN, action=True, timeout=30):
+    headers = {}
+    data = None
+    if form is not None:
+        data = urllib.parse.urlencode(form, doseq=True).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        method = "POST"
+    if auth is not None:
+        token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
+        headers["Authorization"] = "Basic " + token
+    if method == "POST" and action:
+        headers["X-Vault-Action"] = "1"
+    req = urllib.request.Request(VAULT + path, data=data, headers=headers, method=method)
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def api(path, form=None, auth=ADMIN, action=True):
+    status, _, body = raw_request("GET" if form is None else "POST", path, form, auth, action)
+    check(status == 200, f"{path}: HTTP {status}: {body[:300]!r}")
+    return json.loads(body.decode("utf-8"))
+
+
+def wait_until(desc, fn, timeout=15, interval=0.1):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as e:  # server may still be starting
+            last = e
+        time.sleep(interval)
+    raise AssertionError(f"timeout waiting for {desc}; last={last!r}")
+
+
+def wait_job(kind, timeout=40):
+    def poll():
+        j = api("/api/job")
+        if j["running"]:
+            return None
+        if j["kind"] == kind and j["state"] != "idle":
+            return j
+        return None
+    return wait_until(f"job {kind}", poll, timeout=timeout)
+
+
+def main():
+    global HTTP_SERVERS, SERVER_LOG, SERVER_PROC, ROOT_DIR
+    if not SERVER_BIN.is_file():
+        raise SystemExit(f"missing {SERVER_BIN}; build it first")
+    ROOT_DIR = Path(tempfile.mkdtemp(prefix="ps5vault-e2e-"))
+    ok = False
+    try:
+        rc = run(ROOT_DIR)
+        ok = True
+        return rc
+    finally:
+        for name in ("SERVER_PROC",):
+            proc = globals().get(name)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        for srv in globals().get("HTTP_SERVERS", []):
+            srv.shutdown()
+            srv.server_close()
+        if globals().get("SERVER_LOG"):
+            try:
+                globals()["SERVER_LOG"].close()
+            except Exception:
+                pass
+        if os.environ.get("VAULT_KEEP_TMP") or not ok:
+            print("kept temp dir:", ROOT_DIR)
+        else:
+            shutil.rmtree(ROOT_DIR, ignore_errors=True)
+
+
+def run(root):
+    global HTTP_SERVERS, SERVER_LOG, SERVER_PROC
+    av = root / "user" / "av_contents"
+    home = root / "user" / "home"
+    appmeta = root / "user" / "appmeta"
+    confdir = root / "config"
+
+    def write(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    # ---- fixtures ----------------------------------------------------------------------------------------
+    data_a = b"\xff\xd8\xff\xe0photo-alpha-" + b"A" * 3000
+    data_b = b"\x89PNG\r\n\x1a\n" + b"B" * 2000
+    data_c = b"\xff\xd8\xff\xe0neon-" + b"C" * 1500
+    data_d = b"\xff\xd8\xff\xe0system-" + b"D" * 400
+    data_e = b"\x00\x00\x00\x18ftypmp42" + b"V" * 5000
+    data_f = b"\x00\x00\x00\x18ftypmp42" + b"W" * 900
+    id_a = "photo/_PS5Vault/PPSA10001/alpha one.jpg"
+    id_b = "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png"
+    id_c = "photo/_PS5Vault/PPSA10002/neon.jpg"
+    id_d = "photo/PPSA10003/system.jpg"
+    id_e = "video/_PS5Vault/PPSA10001/clip one.mp4"
+    id_f = "video/_PS5Vault/PPSA10002/deep/level/clip2.mp4"
+    write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", data_a)
+    write(av / "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png", data_b)
+    write(av / "photo/_PS5Vault/PPSA10002/neon.jpg", data_c)
+    write(av / "photo/NPXS40087/PPSA10003/system.jpg", data_d)
+    write(av / "video/_PS5Vault/PPSA10001/clip one.mp4", data_e)
+    write(av / "video/_PS5Vault/PPSA10002/deep/level/clip2.mp4", data_f)
+    write(av / "photo/_PS5Vault/PPSA10001/ignore.txt", b"not a capture")
+    write(av / "thumbnails/photo/_PS5Vault/PPSA10001/alpha one.jpg.jpg", b"thumb-a")
+
+    write(appmeta / "PPSA10001/param.json", b'{"titleId":"PPSA10001","titleName":"Starlight Odyssey"}')
+    write(appmeta / "PPSA10001/icon0.png", b"\x89PNG\r\n\x1a\nicon-star")
+    write(appmeta / "PPSA10002/param.json", b'{"titleId":"PPSA10002","titleName":"Neon Drift"}')
+    write(appmeta / "PPSA10003/param.json", b'{"titleId":"PPSA10003","titleName":"Skyward Tactics"}')
+    write(appmeta / "CUSA20001/param.json", b'{"titleId":"CUSA20001","titleName":"Pixel Racer"}')
+
+    save_p1 = home / "10000001/savedata_prospero/PPSA10001"
+    save_p2 = home / "10000001/savedata_prospero/PPSA10002"
+    save_p4 = home / "10000001/savedata/CUSA20001"
+    save_data = {
+        "saves/10000001/savedata_prospero/PPSA10001/sce_sdmemory/data.bin": (save_p1 / "sce_sdmemory/data.bin", b"S" * 256),
+        "saves/10000001/savedata_prospero/PPSA10001/sce_sdmemory/nested/info.txt": (save_p1 / "sce_sdmemory/nested/info.txt", b"save-info-" + b"i" * 22),
+        "saves/10000001/savedata_prospero/PPSA10002/sce_sdmemory/data.bin": (save_p2 / "sce_sdmemory/data.bin", b"p2-" + b"2" * 97),
+        "saves/10000001/savedata/CUSA20001/sce_sdmemory/data.bin": (save_p4 / "sce_sdmemory/data.bin", b"p4-" + b"4" * 61),
+    }
+    for rel, (path, data) in save_data.items():
+        write(path, data)
+    (home / "10000001/savedata_prospero/PPSA99999").mkdir(parents=True, exist_ok=True)
+    (home / "10000001/savedata_prospero/BAD").mkdir(parents=True, exist_ok=True)
+
+    def enc(s):
+        safe = "-_.~"
+        return "".join(c if (c.isalnum() and ord(c) < 128) or c in safe else
+                       "".join(f"%{b:02X}" for b in c.encode("utf-8")) for c in s)
+
+    conf = confdir / "vault.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(
+        "webdav_url=" + enc(WD_URL) + "\nwebdav_dir=" + BASE_REMOTE + "\nwebdav_user=" + WD_USER +
+        "\nwebdav_pass=" + enc(WD_PASS) + "\ntg_token=" + enc(TG_TOKEN) + "\ntg_chat=" + enc(TG_CHAT) +
+        "\ntg_api=" + enc(TG_API) + "\ntg_proxy=\nauth_user=" + ADMIN_USER + "\nauth_pass=" + enc(ADMIN_PASS) +
+        "\ninsecure_tls=0\n", encoding="utf-8")
+
+    # ---- mocks -------------------------------------------------------------------------------------------
+    wd_srv = ThreadingHTTPServer(("127.0.0.1", WD_PORT), WebDavHandler)
+    tg_srv = ThreadingHTTPServer(("127.0.0.1", TG_PORT), TelegramHandler)
+    for srv in (wd_srv, tg_srv):
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    HTTP_SERVERS = [wd_srv, tg_srv]
+
+    env = os.environ.copy()
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(k, None)
+    env.update({
+        "VAULT_HOST_ROOT": str(confdir),
+        "VAULT_AV_ROOT": str(av),
+        "VAULT_HOME_ROOT": str(home),
+        "VAULT_APPMETA_ROOT": str(appmeta),
+        "VAULT_CA_FILE": "/etc/ssl/certs/ca-certificates.crt",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+    })
+    SERVER_LOG = open(root / "server.log", "wb")
+    SERVER_PROC = subprocess.Popen([str(SERVER_BIN)], cwd=str(root), env=env,
+                                   stdout=SERVER_LOG, stderr=subprocess.STDOUT)
+
+    def server_ready():
+        if SERVER_PROC.poll() is not None:
+            raise RuntimeError("server exited early:\n" + (root / "server.log").read_text(errors="replace")[-4000:])
+        code, _, body = raw_request("GET", "/api/status", auth=ADMIN, timeout=2)
+        if code == 200:
+            j = json.loads(body)
+            if j.get("photos") == 4 and j.get("videos") == 2 and j.get("saves") == 3:
+                return True
+        return False
+
+    wait_until("server HTTP + initial scans", server_ready, timeout=45, interval=0.2)
+    print("[ok] server up, initial scan complete")
+
+    # ---- auth, CSRF, page --------------------------------------------------------------------------------
+    code, _, body = raw_request("GET", "/", auth=("admin", "wrong"))
+    eq(code, 401, "wrong password must be rejected")
+    code, _, body = raw_request("GET", "/", auth=None)
+    eq(code, 401, "missing login must be rejected")
+    code, _, body = raw_request("GET", "/", auth=ADMIN)
+    eq(code, 200, "page without auth configured correctly")
+    check(b"PS5 Vault" in body and b"/api/captures" in body, "page should be the Vault manager HTML")
+    check("媒体库".encode("utf-8") in body, "page should contain the Chinese UI")
+    code, _, _ = raw_request("POST", "/api/backup/captures", form=[("ids", id_a)], auth=ADMIN, action=False)
+    eq(code, 403, "POST without X-Vault-Action must be rejected")
+    code, _, _ = raw_request("POST", "/api/backup/captures", form=[("ids", id_a)], auth=("admin", "x"), action=True)
+    eq(code, 401, "POST with wrong password must be rejected")
+    print("[ok] authentication + CSRF + page")
+
+    # ---- captures API + static files ---------------------------------------------------------------------
+    status = api("/api/status")
+    eq(status["version"], "1.0.0", "version")
+    eq(status["photos"], 4, "photo count")
+    eq(status["videos"], 2, "video count")
+    eq(status["saves"], 3, "save count")
+    eq(status["web"], True, "web status")
+    eq(status["webdav"]["url"], WD_URL, "webdav url in status")
+    eq(status["webdav"]["pass_set"], True, "webdav password set flag")
+    eq(status["telegram"]["token_set"], True, "telegram token set flag")
+    eq(status["telegram"]["api"], TG_API, "telegram api in status")
+    eq(status["auth"]["pass_set"], True, "auth password set flag")
+
+    caps = api("/api/captures")
+    items = {it["id"]: it for it in caps["items"]}
+    eq(set(items), {id_a, id_b, id_c, id_d, id_e, id_f}, "capture ids")
+    eq(items[id_a]["t"], "p", "photo type")
+    eq(items[id_a]["th"], True, "thumbnail flag present")
+    eq(items[id_b]["th"], False, "no thumbnail flag for B")
+    eq(items[id_e]["t"], "v", "video type")
+    eq(items[id_e]["g"], "PPSA10001", "video game id")
+    eq(items[id_a]["s"], len(data_a), "size A")
+    eq(items[id_f]["g"], "PPSA10002", "game id for nested video")
+    games = {g["id"]: g for g in caps["games"]}
+    eq(set(games), {"PPSA10001", "PPSA10002", "PPSA10003"}, "game ids")
+    eq(games["PPSA10001"]["name"], "Starlight Odyssey", "game title")
+    eq((games["PPSA10001"]["p"], games["PPSA10001"]["v"], games["PPSA10001"]["n"]), (2, 1, 3), "game counts")
+    eq(games["PPSA10001"]["icon"], True, "icon flag")
+    eq(games["PPSA10002"]["icon"], False, "icon flag B")
+    eq(games["PPSA10002"]["name"], "Neon Drift", "game title 2")
+    eq(games["PPSA10003"]["name"], "Skyward Tactics", "legacy NPXS40087 capture game title")
+    eq((games["PPSA10003"]["p"], games["PPSA10003"]["v"], games["PPSA10003"]["n"]), (1, 0, 1),
+       "legacy NPXS40087 capture counts")
+    eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"], games["PPSA10002"]["n"]), (1, 1, 2), "game counts 2")
+
+    def get_bytes(path):
+        code, headers, body = raw_request("GET", path, auth=ADMIN)
+        return code, headers, body
+
+    q_a = urllib.parse.quote(id_a, safe="/")
+    q_b = urllib.parse.quote(id_b, safe="/")
+    q_e = urllib.parse.quote(id_e, safe="/")
+    code, headers, body = get_bytes("/f/" + q_a)
+    eq(code, 200, "file A status")
+    eq(body, data_a, "file A body")
+    check(headers.get("Content-Type", "").startswith("image/jpeg"), "file A content type")
+    code, _, body = get_bytes("/f/" + q_e)
+    eq(code, 200, "file E status")
+    eq(body, data_e, "file E body")
+    code, _, body = get_bytes("/t/" + q_a)
+    eq((code, body), (200, b"thumb-a"), "thumbnail A")
+    code, _, body = get_bytes("/t/" + q_e)
+    eq(code, 404, "thumbnail missing for video")
+    code, _, body = get_bytes("/icon/PPSA10001")
+    eq(code, 200, "icon status")
+    eq(body, b"\x89PNG\r\n\x1a\nicon-star", "icon body")
+    code, _, _ = get_bytes("/icon/PPSA10002")
+    eq(code, 404, "missing icon")
+    code, _, _ = get_bytes("/f/photo/_PS5Vault/PPSA10001/ignore.txt")
+    eq(code, 404, "non media file must not be served")
+    print("[ok] captures API + files + icons")
+
+    # ---- saves API ----------------------------------------------------------------------------------------
+    saves = api("/api/saves")
+    sm = {s["id"]: s for s in saves["items"]}
+    eq(set(sm), {
+        "save/savedata_prospero/10000001/PPSA10001",
+        "save/savedata_prospero/10000001/PPSA10002",
+        "save/savedata/10000001/CUSA20001",
+    }, "save ids")
+    s1 = sm["save/savedata_prospero/10000001/PPSA10001"]
+    eq((s1["kind"], s1["uid"], s1["tid"], s1["name"], s1["n"], s1["s"]),
+       ("savedata_prospero", "10000001", "PPSA10001", "Starlight Odyssey", 2, 288), "save 1 entry")
+    s4 = sm["save/savedata/10000001/CUSA20001"]
+    eq((s4["kind"], s4["name"], s4["n"], s4["s"]), ("savedata", "Pixel Racer", 1, 64), "PS4 save entry")
+    print("[ok] saves API")
+
+    # ---- connection tests + settings round trip ------------------------------------------------------------
+    r = api("/api/test/webdav", form=[])
+    eq((r["ok"], "读写权限正常" in r["message"]), (True, True), f"webdav test: {r}")
+    with WD_LOCK:
+        check(any(d == BASE_REMOTE for d in WD_DIRS), "webdav test should create base directory")
+        check(not any("_ps5vault_test_" in d for d in WD_DIRS), "webdav test dir should be deleted")
+    r = api("/api/test/telegram", form=[])
+    eq(r["ok"], True, f"telegram test: {r}")
+    check("@vault_test_bot" in r["message"] and "Vault Test Chat" in r["message"], "telegram test message")
+
+    r = api("/api/settings", form=[
+        ("webdav_url", WD_URL), ("webdav_dir", BASE_REMOTE), ("webdav_user", WD_USER), ("webdav_pass", ""),
+        ("tg_token", ""), ("tg_chat", TG_CHAT), ("tg_api", TG_API), ("tg_proxy", ""),
+        ("auth_user", ADMIN_USER), ("auth_pass", ""),
+    ])
+    eq(r["ok"], True, f"save settings: {r}")
+    st = api("/api/status")
+    eq(st["webdav"]["pass_set"], True, "blank password must preserve webdav password")
+    eq(st["telegram"]["token_set"], True, "blank token must preserve telegram token")
+    eq(st["telegram"]["api"], TG_API, "telegram api preserved")
+    eq(st["auth"]["pass_set"], True, "blank auth password must preserve it")
+    text = conf.read_text(encoding="utf-8")
+    check("tg_token=123456%3ATESTTOKEN" in text, "telegram token should be stored percent-encoded")
+    check("123456:TESTTOKEN" not in text, "telegram token must not be stored in clear text")
+    check("webdav_pass=" + enc(WD_PASS) in text, "webdav password persisted")
+    check("auth_pass=" + ADMIN_PASS in text, "auth password preserved")
+    print("[ok] WebDAV + Telegram connection tests, settings preserve secrets")
+
+    # ---- WebDAV capture backup + dedup --------------------------------------------------------------------
+    r = api("/api/backup/captures", form=[("ids", id_a), ("ids", id_e)])
+    eq(r["ok"], True, f"start capture backup: {r}")
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 2, 2, 0, 0), f"job 1: {j}")
+    eq(j["bytes"], len(data_a) + len(data_e), "job 1 bytes")
+    ra, re_ = BASE_REMOTE + "/captures/PPSA10001/alpha one.jpg", BASE_REMOTE + "/captures/PPSA10001/clip one.mp4"
+    with WD_LOCK:
+        eq(WD_FILES.get(ra), data_a, "remote A")
+        eq(WD_FILES.get(re_), data_e, "remote E")
+        check(BASE_REMOTE + "/captures/PPSA10001" in WD_DIRS, "remote game dir created")
+        puts = sum(1 for m, _, _ in WD_LOG if m == "PUT")
+        eq(puts, 2, "PUT count after first job")
+    check(any("上传完成" in line for line in j["logs"]), "job logs should report uploads")
+
+    r = api("/api/backup/captures", form=[("ids", id_a), ("ids", id_e)])
+    eq(r["ok"], True, "start repeat backup")
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 2, 0, 2, 0), f"job 2: {j}")
+    with WD_LOCK:
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 2, "no PUT for files already on WebDAV")
+
+    # same name + same size on both sides is treated as already backed up (documented rule)
+    modified_same = b"\xff\xd8\xff\xe0photo-alpha-" + b"X" * 3000
+    write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", modified_same)
+    r = api("/api/backup/captures", form=[("ids", id_a)])
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 0, 1, 0), f"job same size: {j}")
+    # a different size is overwritten
+    modified_bigger = modified_same + b"Z" * 10
+    write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", modified_bigger)
+    r = api("/api/backup/captures", form=[("ids", id_a)])
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0), f"job bigger: {j}")
+    with WD_LOCK:
+        eq(WD_FILES.get(ra), modified_bigger, "changed-size file overwritten")
+
+    # one-click "back all": all current captures
+    all_ids = [it["id"] for it in api("/api/captures")["items"]]
+    r = api("/api/backup/captures", form=[("ids", x) for x in all_ids])
+    eq(r["ok"], True, f"start backup all: {r}")
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 6, 4, 2, 0), f"job all: {j}")
+    expected_remote = {
+        ra: modified_bigger,
+        re_: data_e,
+        BASE_REMOTE + "/captures/PPSA10001/sub dir/中文 图.png": data_b,
+        BASE_REMOTE + "/captures/PPSA10002/neon.jpg": data_c,
+        BASE_REMOTE + "/captures/PPSA10002/deep/level/clip2.mp4": data_f,
+        BASE_REMOTE + "/captures/PPSA10003/system.jpg": data_d,
+    }
+    with WD_LOCK:
+        for path, want in expected_remote.items():
+            eq(WD_FILES.get(path), want, f"remote file {path}")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 7, "total PUT count")
+    r = api("/api/backup/captures", form=[])
+    eq(r["ok"], False, "empty capture selection should fail")
+    print("[ok] WebDAV capture backup: upload, skip by name+size, overwrite changed size, nested/unicode paths")
+
+    # ---- WebDAV save backup -------------------------------------------------------------------------------
+    save_ids = list(sm)
+    r = api("/api/backup/saves", form=[("ids", x) for x in save_ids])
+    eq(r["ok"], True, f"start save backup: {r}")
+    j = wait_job("backup-saves")
+    want_save_bytes = sum(len(d) for _, d in save_data.values())
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"], j["bytes"]),
+       ("done", 4, 4, 0, 0, want_save_bytes), f"save job: {j}")
+    with WD_LOCK:
+        for rel, (_, data) in save_data.items():
+            eq(WD_FILES.get(BASE_REMOTE + "/" + rel), data, f"remote save {rel}")
+    r = api("/api/backup/saves", form=[("ids", x) for x in save_ids])
+    j = wait_job("backup-saves")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 4, 0, 4, 0), f"save repeat: {j}")
+    print("[ok] WebDAV save backup: all files under saves/, nested files, repeat all skipped")
+
+    # ---- Telegram -----------------------------------------------------------------------------------------
+    with TG_LOCK:
+        uploads_before = len(TG_UPLOADS)
+    send_ids = [id_a, id_e, id_b]
+    r = api("/api/telegram", form=[("ids", x) for x in send_ids])
+    eq(r["ok"], True, f"start telegram: {r}")
+    j = wait_job("telegram")
+    sent_bytes = len(modified_bigger) + len(data_e) + len(data_b)
+    eq((j["state"], j["total"], j["uploaded"], j["failed"], j["bytes"]), ("done", 3, 3, 0, sent_bytes), f"tg job: {j}")
+    with TG_LOCK:
+        uploads = TG_UPLOADS[uploads_before:]
+    eq(len(uploads), 3, "telegram upload count")
+    by_name = {u["file"]["filename"]: u for u in uploads}
+    eq(set(by_name), {"alpha one.jpg", "clip one.mp4", "中文 图.png"}, "telegram filenames")
+    ph = by_name["alpha one.jpg"]
+    eq((ph["method"], ph["file"]["field"], ph["file"]["data"]), ("sendPhoto", "photo", modified_bigger), "tg photo A")
+    eq(ph["fields"].get("chat_id"), TG_CHAT, "tg chat id")
+    check("Starlight Odyssey" in ph["fields"].get("caption", "") and "alpha one.jpg" in ph["fields"].get("caption", ""),
+          "tg caption A")
+    pp = by_name["中文 图.png"]
+    eq((pp["method"], pp["file"]["data"]), ("sendPhoto", data_b), "tg PNG B")
+    pv = by_name["clip one.mp4"]
+    eq((pv["method"], pv["file"]["field"], pv["file"]["data"]), ("sendVideo", "video", data_e), "tg video E")
+    eq(pv["fields"].get("supports_streaming"), "true", "tg video streaming flag")
+    check("Starlight Odyssey" in pv["fields"].get("caption", ""), "tg caption video")
+    st = api("/api/status")
+    eq(st["sent"], 3, "sent counter after telegram job")
+    print("[ok] Telegram: photo, PNG, video multipart uploads with captions and chat id")
+
+    # ---- delete --------------------------------------------------------------------------------------------
+    r = api("/api/delete", form=[("ids", id_d), ("ids", id_b)])
+    eq((r["ok"], r["deleted"], r["failed"]), (True, 2, 0), f"delete: {r}")
+    check(not (av / "photo/NPXS40087/PPSA10003/system.jpg").exists(), "D file deleted")
+    check(not (av / "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png").exists(), "B file deleted")
+    check((av / "photo/_PS5Vault/PPSA10001/alpha one.jpg").exists(), "other file kept")
+    caps = api("/api/captures")
+    eq({it["id"] for it in caps["items"]}, {id_a, id_c, id_e, id_f}, "capture ids after delete")
+    games = {g["id"]: g for g in caps["games"]}
+    eq(set(games), {"PPSA10001", "PPSA10002"}, "games after delete")
+    eq((games["PPSA10001"]["p"], games["PPSA10001"]["v"]), (1, 1), "counts after delete")
+    eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"]), (1, 1), "counts after delete 2")
+    st = api("/api/status")
+    eq((st["photos"], st["videos"], st["saves"]), (2, 2, 3), "status counts after delete")
+    code, _, _ = get_bytes("/f/" + q_b)
+    eq(code, 404, "deleted file must be gone")
+    r = api("/api/delete", form=[("ids", id_b)])
+    eq((r["ok"], r["deleted"], r["failed"]), (False, 0, 1), f"deleting missing file: {r}")
+    r = api("/api/delete", form=[])
+    eq(r["ok"], False, "empty delete selection")
+    print("[ok] delete: multi-select delete, thumbnail cleanup, scan refresh, missing file error")
+
+    # ---- disable login and confirm access changes ----------------------------------------------------------
+    r = api("/api/settings", form=[("clear_auth_pass", "1")])
+    eq(r["ok"], True, f"clear auth: {r}")
+    st = api("/api/status", auth=None)
+    eq(st["auth"]["pass_set"], False, "auth disabled")
+    code, _, _ = raw_request("GET", "/", auth=None)
+    eq(code, 200, "page accessible after login disabled")
+    code, _ = raw_request("POST", "/api/delete", form=[("ids", id_c)], action=False)[:2]
+    eq(code, 403, "CSRF token still required after auth disabled")
+    print("[ok] login can be disabled; CSRF still enforced")
+
+    # ---- summary -------------------------------------------------------------------------------------------
+    print("ALL HOST E2E TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except AssertionError as e:
+        print("TEST FAILURE:", e)
+        proc = globals().get("SERVER_PROC")
+        if proc is not None and proc.poll() is not None:
+            log = globals().get("SERVER_LOG")
+            print("server exited with", proc.returncode)
+        raise

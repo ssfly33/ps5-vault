@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -827,27 +828,23 @@ std::string BuildCapturesJson(const std::vector<Item>& items)
 			s.icon = IsValidTid(it.game) && OrbisIsFile(IconPath(it.game));
 		}
 		(it.video ? s.videos : s.photos)++;
-		char num[128];
-		snprintf(num, sizeof(num), "{\"id\":\"%s\",\"t\":\"%c\",\"g\":\"%s\",\"s\":%lld,\"m\":%lld,\"th\":%s}",
-			JsonEscape(it.id).c_str(), it.video ? 'v' : 'p', JsonEscape(it.game).c_str(), it.size, it.mtime,
-			it.thumb ? "true" : "false");
 		if (i)
 			j += ",";
-		j += num;
+		j += "{\"id\":" + JStr(it.id) + ",\"t\":\"" + (it.video ? "v" : "p") + "\",\"g\":" + JStr(it.game) +
+			 ",\"s\":" + std::to_string(it.size) + ",\"m\":" + std::to_string(it.mtime) +
+			 ",\"th\":" + (it.thumb ? "true" : "false") + "}";
 	}
 	j += "],\"games\":[";
 	bool first = true;
 	for (const auto& g : games)
 	{
 		const Stat& s = g.second;
-		char counts[128];
-		snprintf(counts, sizeof(counts), "{\"id\":\"%s\",\"name\":\"%s\",\"n\":%d,\"p\":%d,\"v\":%d,\"icon\":%s}",
-			JsonEscape(g.first).c_str(), JsonEscape(s.name).c_str(), s.photos + s.videos, s.photos, s.videos,
-			s.icon ? "true" : "false");
 		if (!first)
 			j += ",";
 		first = false;
-		j += counts;
+		j += "{\"id\":" + JStr(g.first) + ",\"name\":" + JStr(s.name) + ",\"n\":" +
+			 std::to_string(s.photos + s.videos) + ",\"p\":" + std::to_string(s.photos) +
+			 ",\"v\":" + std::to_string(s.videos) + ",\"icon\":" + (s.icon ? "true" : "false") + "}";
 	}
 	j += "]}";
 	return j;
@@ -859,15 +856,12 @@ std::string BuildSavesJson(const std::vector<SaveEntry>& saves)
 	for (size_t i = 0; i < saves.size(); i++)
 	{
 		const SaveEntry& s = saves[i];
-		char row[512];
-		snprintf(row, sizeof(row), "{\"id\":\"%s\",\"kind\":\"%s\",\"uid\":\"%s\",\"tid\":\"%s\",\"name\":\"%s\","
-								   "\"s\":%lld,\"m\":%lld,\"n\":%d,\"icon\":%s}",
-			JsonEscape(s.id).c_str(), JsonEscape(s.kind).c_str(), JsonEscape(s.uid).c_str(), JsonEscape(s.tid).c_str(),
-			JsonEscape(s.name).c_str(), s.size, s.mtime, s.files,
-			IsValidTid(s.tid) && OrbisIsFile(IconPath(s.tid)) ? "true" : "false");
 		if (i)
 			j += ",";
-		j += row;
+		j += "{\"id\":" + JStr(s.id) + ",\"kind\":" + JStr(s.kind) + ",\"uid\":" + JStr(s.uid) +
+			 ",\"tid\":" + JStr(s.tid) + ",\"name\":" + JStr(s.name) + ",\"s\":" + std::to_string(s.size) +
+			 ",\"m\":" + std::to_string(s.mtime) + ",\"n\":" + std::to_string(s.files) +
+			 ",\"icon\":" + ((IsValidTid(s.tid) && OrbisIsFile(IconPath(s.tid))) ? "true" : "false") + "}";
 	}
 	j += "]}";
 	return j;
@@ -1348,9 +1342,17 @@ bool EnsureDirChain(const Config& c, DavCache& cache, const std::string& effRel,
 			{
 				std::string e;
 				const long code = DoMkcol(c, cur, e);
-				if (!code)
+				// Existing collections answer 405; some servers answer 301/302 when the URL has no trailing slash.
+				const bool existsOrMade = code == 200 || code == 201 || code == 204 || code == 405 || code == 301 ||
+										  code == 302;
+				if (!existsOrMade)
 				{
-					err = std::string("创建目录 ") + cur + " 失败: " + e;
+					if (!e.empty())
+						err = std::string("创建目录 ") + cur + " 失败: " + e;
+					else if (code)
+						err = std::string("创建目录 ") + cur + " 失败: HTTP " + std::to_string(code);
+					else
+						err = std::string("创建目录 ") + cur + " 失败";
 					return false;
 				}
 				cache.ensured.insert(cur);
