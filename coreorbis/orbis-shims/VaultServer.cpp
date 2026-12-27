@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "VaultServer.h"
+#include "JxrDecode.h"
 #include "OrbisPaths.h"
 
 #include <curl/curl.h>
@@ -45,7 +46,7 @@
 #include <vector>
 
 #ifndef GENPLUS_PS5_VERSION
-#define GENPLUS_PS5_VERSION "1.0.0"
+#define GENPLUS_PS5_VERSION "1.1.0"
 #endif
 
 namespace captures
@@ -371,22 +372,29 @@ std::string FilePath(const std::string& id)
 	return AvRoot() + "/" + AvPath(id);
 }
 
-bool ThumbExists(const std::string& id, std::string* out = nullptr)
+// PS5 13.x stores gallery thumbnails next to the capture name with an extra suffix:
+// "0001.jxr" -> "0001.jxr.jxr", "0001.jpg" -> "0001.jpg.jpeg", "clip.webm" -> "clip.webm.jpg".
+std::vector<std::string> ThumbCandidates(const std::string& id)
 {
 	const std::string base = AvRoot() + "/thumbnails/" + AvPath(id);
-	const std::string jpg = base + ".jpg", jpeg = base + ".jpeg";
-	struct stat st;
-	if (stat(jpg.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+	static const char* exts[] = {".jpg", ".jpeg", ".jxr", ".png", ".webp"};
+	std::vector<std::string> out;
+	for (const char* e : exts)
+		out.push_back(base + e);
+	return out;
+}
+
+bool ThumbExists(const std::string& id, std::string* out = nullptr)
+{
+	for (const std::string& p : ThumbCandidates(id))
 	{
-		if (out)
-			*out = jpg;
-		return true;
-	}
-	if (stat(jpeg.c_str(), &st) == 0 && S_ISREG(st.st_mode))
-	{
-		if (out)
-			*out = jpeg;
-		return true;
+		struct stat st;
+		if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+		{
+			if (out)
+				*out = p;
+			return true;
+		}
 	}
 	return false;
 }
@@ -450,7 +458,7 @@ void ScanDir(const std::string& dir, const std::string& prefix, bool video, int 
 				ScanDir(path, prefix + "/" + n, video, depth - 1, out);
 			continue;
 		}
-		if (!S_ISREG(st.st_mode) || !(video ? Ext(n, {".mp4", ".webm"}) : Ext(n, {".jpg", ".jpeg", ".png", ".webp"})))
+		if (!S_ISREG(st.st_mode) || !(video ? Ext(n, {".mp4", ".webm"}) : Ext(n, {".jpg", ".jpeg", ".png", ".webp", ".jxr"})))
 			continue;
 		Item it;
 		it.id = prefix + "/" + n;
@@ -1039,6 +1047,51 @@ std::string EncodePath(const std::string& rel)
 	return o;
 }
 
+// OpenList/AList URLs are often pasted with raw Chinese (or spaces) in the path. libcurl expects a URL,
+// not a raw UTF-8 path, so encode only the path bytes. Valid %HH escapes already in the URL are kept
+// byte-for-byte, which means an already-encoded URL is never encoded a second time.
+std::string NormalizeWebDavUrl(const std::string& raw)
+{
+	const std::string u = Trim(raw);
+	const size_t scheme = u.find("://");
+	if (scheme == std::string::npos)
+		return u;
+	const size_t slash = u.find('/', scheme + 3);
+	if (slash == std::string::npos)
+		return u;
+	const size_t end = u.find_first_of("?#", slash);
+	const size_t pathEnd = end == std::string::npos ? u.size() : end;
+	static const char* hex = "0123456789ABCDEF";
+	std::string out = u.substr(0, slash);
+	for (size_t i = slash; i < pathEnd; i++)
+	{
+		const unsigned char c = static_cast<unsigned char>(u[i]);
+		if (c == '%' && i + 2 < pathEnd &&
+			isxdigit(static_cast<unsigned char>(u[i + 1])) &&
+			isxdigit(static_cast<unsigned char>(u[i + 2])))
+		{
+			out.append(u, i, 3);
+			i += 2;
+			continue;
+		}
+		const bool literal = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' ||
+			c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' ||
+			c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == ':' ||
+			c == '@' || c == '/';
+		if (literal)
+			out += char(c);
+		else
+		{
+			out += '%';
+			out += hex[c >> 4];
+			out += hex[c & 15];
+		}
+	}
+	out.append(u, pathEnd, std::string::npos);
+	return out;
+}
+
 std::string TrimRightSlash(std::string s)
 {
 	while (!s.empty() && s.back() == '/')
@@ -1048,7 +1101,7 @@ std::string TrimRightSlash(std::string s)
 
 std::string DavUrl(const Config& c, const std::string& effRel, bool dir)
 {
-	std::string u = TrimRightSlash(Trim(c.webdav_url));
+	std::string u = TrimRightSlash(NormalizeWebDavUrl(c.webdav_url));
 	const std::string rel = TrimSlashes(effRel);
 	u += "/";
 	if (!rel.empty())
@@ -1615,13 +1668,29 @@ bool TestTelegram(const Config& c, std::string& message)
 
 bool TgSendFile(const Config& c, const LocalFile& f, const std::string& game, std::string& err)
 {
-	const std::string name = BaseName(f.path);
+	const std::string origName = BaseName(f.path);
+	std::string name = origName;
+	std::string jxrJpeg;
+	const bool fromJxr = Ext(origName, {".jxr"});
+	if (fromJxr)
+	{
+		// Telegram does not render JPEG XR as a photo. Decode it here so the user receives a normal
+		// image it can preview in chat; original files are left untouched for WebDAV backup.
+		std::string je;
+		if (!vault::JxrToJpeg(f.path, 2560, jxrJpeg, je))
+		{
+			err = "JXR 截图转码失败: " + je;
+			return false;
+		}
+		name = origName.substr(0, origName.size() - 4) + ".jpg";
+	}
+	const long long sendSize = fromJxr ? (long long)jxrJpeg.size() : f.size;
 	static const long long kPhotoLimit = 10LL * 1024 * 1024;
 	static const long long kLimit = 50LL * 1024 * 1024;
 	std::string method, field;
 	if (Ext(name, {".jpg", ".jpeg", ".png"}))
 	{
-		if (f.size <= kPhotoLimit)
+		if (sendSize <= kPhotoLimit)
 		{
 			method = "sendPhoto";
 			field = "photo";
@@ -1634,7 +1703,7 @@ bool TgSendFile(const Config& c, const LocalFile& f, const std::string& game, st
 	}
 	else if (Ext(name, {".mp4"}))
 	{
-		if (f.size > kLimit)
+		if (sendSize > kLimit)
 		{
 			err = "文件超过 Telegram Bot API 的 50MB 上传上限";
 			return false;
@@ -1644,7 +1713,7 @@ bool TgSendFile(const Config& c, const LocalFile& f, const std::string& game, st
 	}
 	else
 	{
-		if (f.size > kLimit)
+		if (sendSize > kLimit)
 		{
 			err = "文件超过 Telegram Bot API 的 50MB 上传上限";
 			return false;
@@ -1677,7 +1746,10 @@ bool TgSendFile(const Config& c, const LocalFile& f, const std::string& game, st
 	part = curl_mime_addpart(form);
 	curl_mime_name(part, field.c_str());
 	curl_mime_filename(part, name.c_str());
-	curl_mime_filedata(part, f.path.c_str());
+	if (fromJxr)
+		curl_mime_data(part, jxrJpeg.data(), jxrJpeg.size());
+	else
+		curl_mime_filedata(part, f.path.c_str());
 	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(h, CURLOPT_MIMEPOST, form);
 	curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -2604,6 +2676,8 @@ std::string MimeFor(const std::string& name)
 		return "image/png";
 	if (Ext(name, {".webp"}))
 		return "image/webp";
+	if (Ext(name, {".jxr"}))
+		return "image/jxr";
 	if (Ext(name, {".mp4"}))
 		return "video/mp4";
 	if (Ext(name, {".webm"}))
@@ -2613,7 +2687,7 @@ std::string MimeFor(const std::string& name)
 
 bool IsMediaName(const std::string& name)
 {
-	return Ext(name, {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".webm"});
+	return Ext(name, {".jpg", ".jpeg", ".png", ".webp", ".jxr", ".mp4", ".webm"});
 }
 
 bool ParseRange(const std::string& header, long long size, long long& from, long long& to)
@@ -2733,6 +2807,95 @@ bool SendFileReq(int fd, const HttpReq& req, const std::string& path, const std:
 	}
 	close(f);
 	return ok;
+}
+
+bool SendBytesReq(int fd, const HttpReq& req, const std::string& data, const char* mime, const std::string& cache)
+{
+	char head[1024];
+	const int n = snprintf(head, sizeof(head),
+		"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: %s\r\n"
+		"X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+		mime, data.size(), cache.c_str());
+	if (n <= 0 || n >= int(sizeof(head)) || !SendAll(fd, head, size_t(n)))
+		return false;
+	return req.method == "HEAD" || data.empty() || SendAll(fd, data.data(), data.size());
+}
+
+// Decoded JPEG previews are cached in memory (LRU by last use). JXR files are only a few MB on disk,
+// but decoding a 4K HDR frame takes long enough that a thumbnail grid should not decode every image twice.
+struct PreviewCacheEntry
+{
+	std::string jpeg;
+	uint64_t used = 0;
+};
+
+std::mutex g_preview_lock;
+std::map<std::string, PreviewCacheEntry> g_preview_cache;
+uint64_t g_preview_clock = 0;
+size_t g_preview_cache_bytes = 0;
+const size_t kPreviewCacheLimit = 64u * 1024u * 1024u;
+
+bool JxrPreviewJpeg(const std::string& path, int maxWidth, std::string& jpeg, std::string& err)
+{
+	struct stat st;
+	if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+	{
+		err = "JXR 文件不存在";
+		return false;
+	}
+	const std::string key = path + "|" + std::to_string((long long)st.st_mtime) + "|" +
+		std::to_string((long long)st.st_size) + "|" + std::to_string(maxWidth);
+	{
+		std::lock_guard<std::mutex> lk(g_preview_lock);
+		auto it = g_preview_cache.find(key);
+		if (it != g_preview_cache.end())
+		{
+			it->second.used = ++g_preview_clock;
+			jpeg = it->second.jpeg;
+			return true;
+		}
+	}
+	if (!vault::JxrToJpeg(path, maxWidth, jpeg, err))
+		return false;
+	if (jpeg.size() > kPreviewCacheLimit)
+		return true;
+	{
+		std::lock_guard<std::mutex> lk(g_preview_lock);
+		auto old = g_preview_cache.find(key);
+		if (old != g_preview_cache.end())
+		{
+			old->second.used = ++g_preview_clock;
+			old->second.jpeg = jpeg;
+			return true;
+		}
+		while (g_preview_cache_bytes + jpeg.size() > kPreviewCacheLimit && !g_preview_cache.empty())
+		{
+			auto victim = g_preview_cache.begin();
+			for (auto it = g_preview_cache.begin(); it != g_preview_cache.end(); ++it)
+				if (it->second.used < victim->second.used)
+					victim = it;
+			g_preview_cache_bytes -= victim->second.jpeg.size();
+			g_preview_cache.erase(victim);
+		}
+		PreviewCacheEntry e;
+		e.jpeg = jpeg;
+		e.used = ++g_preview_clock;
+		g_preview_cache_bytes += jpeg.size();
+		g_preview_cache.emplace(key, std::move(e));
+	}
+	return true;
+}
+
+bool SendJxrPreview(int fd, const HttpReq& req, const std::string& path, int maxWidth, const std::string& cache)
+{
+	std::string jpeg, e;
+	if (!JxrPreviewJpeg(path, maxWidth, jpeg, e))
+	{
+		OrbisLog("[vault] JXR preview failed for %s: %s", path.c_str(), e.c_str());
+		SendJson(fd, 500, ApiError("无法显示 JXR 截图: " + e));
+		return false;
+	}
+	return SendBytesReq(fd, req, jpeg, "image/jpeg", cache);
 }
 
 void SaveSettingsFromForm(const FormFields& f, std::string& err)
@@ -2921,9 +3084,8 @@ void HandlePost(int fd, const HttpReq& req, const FormFields& f)
 						errors.push_back("删除失败: " + name + ": " + strerror(errno));
 					continue;
 				}
-				const std::string thumb = AvRoot() + "/thumbnails/" + AvPath(id);
-				unlink((thumb + ".jpg").c_str());
-				unlink((thumb + ".jpeg").c_str());
+				for (const std::string& t : ThumbCandidates(id))
+					unlink(t.c_str());
 				deleted++;
 			}
 			if (deleted > 0)
@@ -3010,6 +3172,23 @@ void HandleRequest(int fd, const HttpReq& req)
 			SendFileReq(fd, req, FilePath(id), "private, max-age=600");
 			return;
 		}
+		if (req.path.rfind("/v/", 0) == 0)
+		{
+			// Browser-viewable photo for the lightbox. JPEG/PNG/WebP originals are sent untouched;
+			// JPEG XR captures are decoded and tone-mapped to JPEG on the console.
+			const std::string id = req.path.substr(3);
+			if (!SafeId(id) || id.rfind("photo/", 0) != 0 || !IsMediaName(BaseName(id)))
+			{
+				SendJson(fd, 404, ApiError("照片不存在"));
+				return;
+			}
+			const std::string path = FilePath(id);
+			if (Ext(BaseName(id), {".jxr"}) || vault::IsJxrFile(path))
+				SendJxrPreview(fd, req, path, 2560, "private, max-age=3600");
+			else
+				SendFileReq(fd, req, path, "private, max-age=600");
+			return;
+		}
 		if (req.path.rfind("/t/", 0) == 0)
 		{
 			const std::string id = req.path.substr(3);
@@ -3020,9 +3199,20 @@ void HandleRequest(int fd, const HttpReq& req)
 			}
 			std::string thumb;
 			if (ThumbExists(id, &thumb))
-				SendFileReq(fd, req, thumb, "private, max-age=3600");
+			{
+				if (Ext(BaseName(id), {".jxr"}) || vault::IsJxrFile(thumb))
+					SendJxrPreview(fd, req, thumb, 640, "private, max-age=3600");
+				else
+					SendFileReq(fd, req, thumb, "private, max-age=3600");
+			}
 			else if (id.rfind("photo/", 0) == 0)
-				SendFileReq(fd, req, FilePath(id), "private, max-age=3600");
+			{
+				const std::string path = FilePath(id);
+				if (Ext(BaseName(id), {".jxr"}) || vault::IsJxrFile(path))
+					SendJxrPreview(fd, req, path, 640, "private, max-age=3600");
+				else
+					SendFileReq(fd, req, path, "private, max-age=3600");
+			}
 			else
 				SendJson(fd, 404, ApiError("缩略图不存在"));
 			return;

@@ -831,7 +831,8 @@ function renderLightbox(){
       note.textContent = '图片无法加载';
       media.replaceChildren(note);
     };
-    img.src = '/f/' + enc(it.id);
+    // /v/ serves JPEG/PNG/WebP originals and decodes PS5's JPEG XR (HDR) screenshots to JPEG.
+    img.src = '/v/' + enc(it.id);
     media.appendChild(img);
   }
   $('lbTitle').textContent = baseName(it.id);

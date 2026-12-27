@@ -1,9 +1,14 @@
-// Captures: installs the dashboard app from files built into the payload (ProsperoInstall.h).
+// PS5 Vault: installs the Media-page web tile from files built into the payload (ProsperoInstall.h).
 //
-// Like PS5SX2's installer: a file is only rewritten when its bytes differ, each one is written to
-// <name>.part, flushed and then renamed over the old one (a power cut leaves either the old or the new file),
-// and eboot.bin goes last, so a half-done update never has a new eboot with old metadata. Nothing outside
-// the app folder is touched.
+// The tile is the same kind as the console's Web File Manager shortcut: sce_sys/param.json (category 65536 and a
+// deeplink to the local web manager) plus icon0.png under /user/app/PPSA99188/. There is no eboot.bin and no native
+// runtime. Each file is written to <name>.part, flushed and renamed over the old one. After the files are in place
+// the title is registered through the console's app installer service.
+//
+// Firmware 13.x no longer exports sceAppInstUtilAppInstallTitleDir. We resolve the installer functions at runtime
+// after dlopen (the approach PS5Upload and PLDMGR use) and fall back to sceAppInstUtilAppInstallAll, which registers
+// every staged title in /user/app. Linking libSceAppInstUtil into the payload can make some loaders hang before main,
+// so keeping the import out of the ELF's DT_NEEDED list is intentional.
 //
 // SPDX-License-Identifier: MIT
 
@@ -15,12 +20,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
-// Overridden by install_data.cpp in the build that carries the app.
+#ifndef VAULT_HOST_TEST
+#include <dlfcn.h>
+#endif
+
+// Overridden by install_data.cpp in the build that carries the tile.
 __attribute__((weak)) const EmbeddedAppFile* EmbeddedAppFiles()
 {
 	return nullptr;
@@ -83,12 +93,92 @@ bool WriteAtomically(const std::string& path, const unsigned char* data, size_t 
 	}
 	return true;
 }
+
+// Remove files left by the 1.0 native title in our own folder. They are not part of the web shortcut, and a stale
+// eboot.bin would launch the old TV screen instead of the browser. Never touches any other title's directory.
+int RemoveLegacyFiles(const std::string& dir)
+{
+	int removed = 0;
+	for (const char* rel : {"eboot.bin", "sce_module/libc.prx", "sce_sys/pic0.dds", "sce_sys/pic1.dds",
+			 "sce_sys/pic0.png", "sce_sys/pic1.png"})
+	{
+		const std::string path = dir + "/" + rel;
+		if (OrbisIsFile(path) && unlink(path.c_str()) == 0)
+		{
+			OrbisLog("[install] removed legacy file %s", path.c_str());
+			removed++;
+		}
+	}
+	rmdir((dir + "/sce_module").c_str());
+	return removed;
+}
+
+#ifndef VAULT_HOST_TEST
+using AppInstUtilInitFn = int (*)(void);
+using AppInstallTitleDirFn = int (*)(const char*, const char*, void*);
+using AppInstallAllFn = int (*)(void*);
+
+// Registers the staged tile. Returns true when the console accepted the registration. On 13.x AppInstallTitleDir
+// is absent and AppInstallAll is used; AppInstallAll may also register other titles already staged in /user/app.
+bool RegisterTitle(const std::string& title, std::string& err)
+{
+	void* lib = dlopen("/system/common/lib/libSceAppInstUtil.sprx", RTLD_LAZY);
+	if (!lib)
+		OrbisLog("[install] dlopen libSceAppInstUtil: %s", dlerror());
+	auto sym = [lib](const char* name) -> void* {
+		void* p = dlsym(RTLD_DEFAULT, name);
+		if (!p && lib)
+			p = dlsym(lib, name);
+		return p;
+	};
+	auto init = reinterpret_cast<AppInstUtilInitFn>(sym("sceAppInstUtilInitialize"));
+	auto install_title_dir = reinterpret_cast<AppInstallTitleDirFn>(sym("sceAppInstUtilAppInstallTitleDir"));
+	auto install_all = reinterpret_cast<AppInstallAllFn>(sym("sceAppInstUtilAppInstallAll"));
+	if (!install_title_dir && !install_all)
+	{
+		err = "AppInstUtil exports are unavailable on this firmware/loader";
+		return false;
+	}
+	if (init)
+	{
+		const int irc = init();
+		OrbisLog("[install] sceAppInstUtilInitialize -> 0x%08x", unsigned(irc));
+	}
+	std::string base = AppBaseDir();
+	if (base.empty() || base.back() != '/')
+		base += '/';
+	const char* used = install_title_dir ? "AppInstallTitleDir" : "AppInstallAll";
+	const int rc = install_title_dir ? install_title_dir(title.c_str(), base.c_str(), nullptr) : install_all(nullptr);
+	// Registering can take a moment on the console; do not let the helper exit or issue another install immediately.
+	usleep(1000000);
+	OrbisLog("[install] %s(%s) -> 0x%08x", used, title.c_str(), unsigned(rc));
+	// 0 = newly installed, 0x80990002 = already installed/restored: both mean the tile is registered.
+	if (rc != 0 && uint32_t(rc) != 0x80990002u)
+	{
+		char buf[96];
+		snprintf(buf, sizeof(buf), "%s returned 0x%08x", used, unsigned(rc));
+		err = buf;
+		return false;
+	}
+	return true;
+}
+#else
+bool RegisterTitle(const std::string&, std::string&)
+{
+	return true;
+}
+#endif
 } // namespace
+
+std::string AppBaseDir()
+{
+	const char* env = getenv("GENPLUS_PS5_APP_BASE");
+	return std::string(env && *env ? env : "/user/app");
+}
 
 std::string AppInstallDir()
 {
-	const char* env = getenv("GENPLUS_PS5_HOMEBREW");
-	return std::string(env && *env ? env : "/data/homebrew") + "/" GENPLUS_TITLE_ID;
+	return AppBaseDir() + "/" GENPLUS_TITLE_ID;
 }
 
 InstallResult InstallApp()
@@ -98,28 +188,15 @@ InstallResult InstallApp()
 		return InstallResult::NothingEmbedded;
 
 	const std::string dir = AppInstallDir();
-	const bool existed = OrbisIsFile(dir + "/eboot.bin");
+	const bool existed = OrbisIsFile(dir + "/sce_sys/param.json");
 	if (!OrbisMkdirs(dir + "/sce_sys"))
 	{
 		OrbisLog("[install] can't create %s", dir.c_str());
 		return InstallResult::Failed;
 	}
 
-	// eboot.bin last
-	std::vector<const EmbeddedAppFile*> order;
-	const EmbeddedAppFile* eboot = nullptr;
-	for (const EmbeddedAppFile* f = files; f->rel; f++)
-	{
-		if (strcmp(f->rel, "eboot.bin") == 0)
-			eboot = f;
-		else
-			order.push_back(f);
-	}
-	if (eboot)
-		order.push_back(eboot);
-
 	int written = 0;
-	for (const EmbeddedAppFile* f : order)
+	for (const EmbeddedAppFile* f = files; f->rel; f++)
 	{
 		const std::string path = dir + "/" + f->rel;
 		const size_t size = size_t(f->end - f->begin);
@@ -136,64 +213,17 @@ InstallResult InstallApp()
 		OrbisLog("[install] wrote %s (%zu bytes)", path.c_str(), size);
 		written++;
 	}
-	if (written == 0)
+	const int removed = RemoveLegacyFiles(dir);
+	std::string err;
+	if (!RegisterTitle(GENPLUS_TITLE_ID, err))
+	{
+		OrbisLog("[install] tile registration failed: %s", err.c_str());
+		return InstallResult::Failed;
+	}
+	if (written == 0 && removed == 0)
 	{
 		OrbisLog("[install] %s is up to date", dir.c_str());
 		return InstallResult::UpToDate;
 	}
 	return existed ? InstallResult::Updated : InstallResult::Installed;
-}
-
-std::string AppMetaDir()
-{
-	const char* env = getenv("GENPLUS_PS5_APPMETA");
-	return std::string(env && *env ? env : "/user/appmeta") + "/" GENPLUS_TITLE_ID;
-}
-
-int SyncAppMeta()
-{
-	// ShadowMountPlus copies sce_sys's art (icon0.png, pic0/pic1, param.json) to /user/appmeta/<title> only when
-	// it first registers a title (or when that folder is gone); the home screen reads it from there. So an update
-	// of the art never reached the screen (1.8: the new pic0.dds stayed in sce_sys). Keep our own title's copy
-	// current. Nothing else in /user/appmeta is touched.
-	const std::string dir = AppMetaDir();
-	if (!OrbisIsDir(dir))
-	{
-		OrbisLog("[appmeta] %s not there yet (ShadowMountPlus registers the title first)", dir.c_str());
-		return 0;
-	}
-	const EmbeddedAppFile* files = EmbeddedAppFiles();
-	if (!files)
-		return 0;
-	int changed = 0;
-	for (const EmbeddedAppFile* f = files; f->rel; f++)
-	{
-		if (strncmp(f->rel, "sce_sys/", 8) != 0)
-			continue;
-		const std::string name = f->rel + 8;
-		const std::string path = dir + "/" + name;
-		const size_t size = size_t(f->end - f->begin);
-		if (SameContent(path, f->begin, size))
-			continue;
-		if (!WriteAtomically(path, f->begin, size))
-		{
-			OrbisLog("[appmeta] can't write %s", path.c_str());
-			continue;
-		}
-		OrbisLog("[appmeta] wrote %s (%zu bytes)", path.c_str(), size);
-		changed++;
-	}
-	// The PNG backgrounds of 1.0-1.7 would hide the DDS ones: remove them (ours, in our title's folders only).
-	for (const char* old : {"pic0.png", "pic1.png"})
-		for (const std::string& d : {dir, AppInstallDir() + "/sce_sys"})
-		{
-			const std::string path = d + "/" + old;
-			if (OrbisIsFile(path) && unlink(path.c_str()) == 0)
-			{
-				OrbisLog("[appmeta] removed the old %s", path.c_str());
-				changed++;
-			}
-		}
-	OrbisLog("[appmeta] %s: %d change(s)", dir.c_str(), changed);
-	return changed;
 }

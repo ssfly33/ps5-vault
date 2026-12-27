@@ -8,3 +8,5 @@ deps/src/
 deps/stub/
 .tmp/
 *.log
+__pycache__/
+*.pyc

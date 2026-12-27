@@ -24,18 +24,33 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-18 libcurl4-openssl-dev ca-certificates
+          sudo apt-get install -y --no-install-recommends clang-18 libcurl4-openssl-dev libjpeg-dev ca-certificates
           clang++-18 --version
 
       - name: Build host test server
         run: |
           set -euo pipefail
           mkdir -p build
+          JXR_DIR=deps/jxrlib
+          JXR_FLAGS="-O2 -fPIC -w -D__ANSI__ -DDISABLE_PERF_MEASUREMENT -I$JXR_DIR -I$JXR_DIR/common/include -I$JXR_DIR/image/sys -I$JXR_DIR/jxrgluelib"
+          mkdir -p build/jxr
+          for src in \
+            image/sys/adapthuff.c image/sys/image.c image/sys/strcodec.c image/sys/strPredQuant.c \
+            image/sys/strTransform.c image/sys/perfTimerANSI.c \
+            image/decode/decode.c image/decode/postprocess.c image/decode/segdec.c image/decode/strdec.c \
+            image/decode/strInvTransform.c image/decode/strPredQuantDec.c image/decode/JXRTranscode.c \
+            image/encode/encode.c image/encode/segenc.c image/encode/strenc.c image/encode/strFwdTransform.c \
+            image/encode/strPredQuantEnc.c \
+            jxrgluelib/JXRGlue.c jxrgluelib/JXRGlueJxr.c jxrgluelib/JXRGluePFC.c jxrgluelib/JXRMeta.c; do
+            clang-18 -std=c11 $JXR_FLAGS -c "$JXR_DIR/$src" -o "build/jxr/$(basename "${src%.c}").o"
+          done
           clang++-18 -std=c++17 -O1 -g -pthread -DVAULT_HOST_TEST \
-            -DGENPLUS_PS5_VERSION='"1.0.0"' \
+            -DGENPLUS_PS5_VERSION='"1.1.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
             -Icoreorbis/include-orbis -Icoreorbis/orbis-shims -Itests \
-            coreorbis/orbis-shims/VaultServer.cpp tests/vault_host_shim.cpp tests/host_server.cpp \
-            -lcurl -o build/vault_host_server
+            -I$JXR_DIR -I$JXR_DIR/common/include -I$JXR_DIR/image/sys -I$JXR_DIR/jxrgluelib \
+            coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp \
+            tests/vault_host_shim.cpp tests/host_server.cpp build/jxr/*.o \
+            -lcurl -ljpeg -lm -o build/vault_host_server
 
       - name: Run API end-to-end tests
         run: |
@@ -69,13 +84,15 @@ jobs:
         run: |
           set -euo pipefail
           make -j"$(nproc)"
-          ls -lh build/ps5/PS5Vault.elf build/ps5/PS5Vault-helper.elf build/app/PPSA99188/eboot.bin
+          ls -lh build/ps5/PS5Vault.elf build/ps5/PS5Vault-helper.elf build/app/PPSA99188/sce_sys/param.json build/app/PPSA99188/sce_sys/icon0.png
 
       - name: Upload ELF artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PS5Vault-v1.0.0
+          name: PS5Vault-v1.1.0
           path: |
             build/ps5/PS5Vault.elf
             build/ps5/PS5Vault-helper.elf
+            build/app/PPSA99188/sce_sys/param.json
+            build/app/PPSA99188/sce_sys/icon0.png
           if-no-files-found: error

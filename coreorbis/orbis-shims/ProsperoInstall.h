@@ -1,10 +1,9 @@
-// Captures: installs the dashboard app (/data/homebrew/<TITLE_ID>/) from files built into the payload.
+// PS5 Vault: installs the Media-page web tile (/user/app/<TITLE_ID>/sce_sys/) from files built into the payload.
 //
-// PS5SX2 gets its app folder from its installer, which downloads a release zip from GitHub and unpacks
-// PPSA99203/ into /data/homebrew/. Win98 carries that folder inside CapturesPS5.elf, its installer, instead
-// (eboot.bin, sce_module/libc.prx, sce_sys/param.json, icon0.png, pic0.dds, pic1.dds -- see install_data.cpp), and
-// writes it every time it is sent when what is on the console differs. ShadowMountPlus then puts the icon
-// on the home screen, as for PS5SX2.
+// The tile follows the console's own web shortcuts (for example the Web File Manager tile): param.json declares
+// applicationCategoryType 65536 and a deeplinkUri, and only icon0.png is needed besides it. There is no eboot.bin.
+// After writing the files the installer registers the title through Sony's app installer service. Firmware 13.x
+// lacks the per-title install export, so it falls back to registering every staged app in /user/app.
 //
 // SPDX-License-Identifier: MIT
 #pragma once
@@ -35,11 +34,10 @@ enum class InstallResult
 	Failed,
 };
 
-// /data/homebrew/<TITLE_ID> (GENPLUS_PS5_HOMEBREW overrides /data/homebrew for the host tests).
+// /user/app (GENPLUS_PS5_APP_BASE overrides /user/app for the host tests).
+std::string AppBaseDir();
+// /user/app/<TITLE_ID>.
 std::string AppInstallDir();
+// Writes the embedded tile files and registers this title with the console. Files that are already up to date
+// still get a registration retry, because a previous install may have failed after writing them.
 InstallResult InstallApp();
-
-// /user/appmeta/<TITLE_ID> (GENPLUS_PS5_APPMETA overrides /user/appmeta for the host tests): where the home screen
-// reads the icon and the backgrounds. Brings our art there up to date; the number of files changed.
-std::string AppMetaDir();
-int SyncAppMeta();

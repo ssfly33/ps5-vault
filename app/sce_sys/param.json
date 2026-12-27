@@ -1,38 +1,17 @@
 {
-  "ageLevel": {
-    "default": 0
-  },
-  "applicationCategoryType": 0,
-  "applicationDrmType": "free",
-  "attribute": 0,
-  "attribute2": 0,
-  "attribute3": 0,
-  "conceptId": "99188",
-  "contentBadgeType": 1,
-  "contentId": "UP9000-PPSA99188_00-PS5VAULT00000001",
-  "contentVersion": "01.000.000",
-  "downloadDataSize": 256,
-  "gameIntent": {
-    "permittedIntents": [
-      {
-        "intentType": "launchActivity"
-      }
-    ]
-  },
+  "applicationCategoryType": 65536,
+  "titleId": "PPSA99188",
+  "deeplinkUri": "http://127.0.0.1:8090/",
   "localizedParameters": {
     "defaultLanguage": "en-US",
     "en-US": {
       "titleName": "PS5 Vault"
+    },
+    "zh-Hans": {
+      "titleName": "游戏档案"
+    },
+    "zh-Hant": {
+      "titleName": "遊戲檔案"
     }
-  },
-  "masterVersion": "01.02",
-  "pubtools": {
-    "creationDate": "2026-10-04 00:00:00",
-    "loudnessSnd0": "-28.00",
-    "toolVersion": "2.00"
-  },
-  "requiredSystemSoftwareVersion": "0x0000000000000000",
-  "sdkVersion": "0x0000000000000000",
-  "titleId": "PPSA99188",
-  "versionFileUri": ""
+  }
 }

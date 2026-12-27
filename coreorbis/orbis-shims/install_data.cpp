@@ -1,8 +1,8 @@
-// Captures: the dashboard app built into CapturesPS5.elf (ProsperoInstall.h).
+// PS5 Vault: the web shortcut tile built into PS5Vault.elf (ProsperoInstall.h).
 //
-// The Makefile passes the five files' paths: eboot.bin (the launcher, which itself carries the emulator),
-// sce_sys/param.json, sce_sys/icon0.png (the Win98 icon, ps5/app/sce_sys/icon0.png),
-// sce_sys/pic0.dds + pic1.dds (the home screen backgrounds) and sce_module/libc.prx (the C runtime module a native title carries, as PS5SX2's app folder). Only the final CapturesPS5.elf links this file.
+// A Media-page web tile only needs sce_sys/param.json and sce_sys/icon0.png. The browser page itself is served by
+// the helper at http://127.0.0.1:8090/, so there is no eboot.bin, native runtime or home-screen art to embed.
+// Only the installer/helper ELF links this file.
 //
 // SPDX-License-Identifier: MIT
 
@@ -18,22 +18,14 @@
 	extern "C" const unsigned char sym##_begin[];                                                              \
 	extern "C" const unsigned char sym##_end[];
 
-GENPLUS_INCBIN(genplus_app_eboot, APP_EBOOT)
 GENPLUS_INCBIN(genplus_app_param, APP_PARAM)
 GENPLUS_INCBIN(genplus_app_icon0, APP_ICON0)
-GENPLUS_INCBIN(genplus_app_pic0, APP_PIC0)
-GENPLUS_INCBIN(genplus_app_pic1, APP_PIC1)
-GENPLUS_INCBIN(genplus_app_libc, APP_LIBC)
 
 const EmbeddedAppFile* EmbeddedAppFiles()
 {
 	static const EmbeddedAppFile files[] = {
-		{"sce_sys/param.json", genplus_app_param_begin, genplus_app_param_end},
 		{"sce_sys/icon0.png", genplus_app_icon0_begin, genplus_app_icon0_end},
-		{"sce_sys/pic0.dds", genplus_app_pic0_begin, genplus_app_pic0_end},
-		{"sce_sys/pic1.dds", genplus_app_pic1_begin, genplus_app_pic1_end},
-		{"sce_module/libc.prx", genplus_app_libc_begin, genplus_app_libc_end},
-		{"eboot.bin", genplus_app_eboot_begin, genplus_app_eboot_end},
+		{"sce_sys/param.json", genplus_app_param_begin, genplus_app_param_end},
 		{nullptr, nullptr, nullptr},
 	};
 	return files;

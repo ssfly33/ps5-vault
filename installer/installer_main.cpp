@@ -1,15 +1,16 @@
 // PS5 Vault: the payloads (PS5Vault.elf and PS5Vault-helper.elf).
 //
-// PS5Vault.elf, sent with a payload manager or the ELF loader (port 9021), is the installer and helper together:
-//   1. it installs or updates the dashboard app in /data/homebrew/PPSA99188 (eboot.bin, sce_module/libc.prx,
-//      sce_sys/param.json, icon0.png, pic0.dds, pic1.dds), built into it (install_data.cpp);
-//   2. then it stays running as the helper that lets the app out of its sandbox (ProsperoJailbreak.h), until
-//      the console is turned off. A second copy sent while one runs only installs. The web manager starts here and
-//      keeps running even if the TV app is closed.
-// PS5Vault-helper.elf (GENPLUS_HELPER_ONLY) is step 2 alone: the app carries it and sends it to the ELF
-// loader itself when no helper answers (after a reboot, for instance).
+// PS5Vault.elf, sent with a payload manager, the Web File Manager or the ELF loader (port 9021), is the installer
+// and helper together:
+//   1. it installs or updates the web shortcut tile in /user/app/PPSA99188 (sce_sys/param.json and icon0.png,
+//      built into it by install_data.cpp) and registers it on the Media page;
+//   2. then it stays running as the helper that serves the web manager at http://<console-ip>:8090/ until the
+//      console is turned off. Opening the tile starts the console's browser at http://127.0.0.1:8090/.
+// A second copy sent while a helper runs only installs and then leaves. After a full reboot launch this ELF (or
+// PS5Vault-helper.elf) again once so the tile's local web page has a server.
+// PS5Vault-helper.elf (GENPLUS_HELPER_ONLY) is step 2 alone.
 //
-// Nothing here writes outside /data/ps5vault and /data/homebrew/PPSA99188.
+// Nothing here writes outside /data/ps5vault and /user/app/PPSA99188.
 //
 // SPDX-License-Identifier: MIT
 
@@ -56,7 +57,7 @@ int main()
 	if (!have_data)
 		OrbisLog("[installer] can't create %s", OrbisRoot().c_str());
 
-	const char* open_hint = "Open it from the PS5 Vault icon on the home screen.";
+	const char* open_hint = "Open the PS5 Vault tile on the Media page.";
 	char msg[512];
 	switch (InstallApp())
 	{
@@ -76,11 +77,6 @@ int main()
 		default:
 			snprintf(msg, sizeof(msg), "PS5 Vault: nothing to install");
 			break;
-	}
-	if (SyncAppMeta() > 0)
-	{
-		const size_t len = strlen(msg);
-		snprintf(msg + len, sizeof(msg) - len, " Home screen art updated (restart the PS5 if it doesn't show).");
 	}
 	OrbisLog("[installer] %s", msg);
 	g_ready_message = msg;

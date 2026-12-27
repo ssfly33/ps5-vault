@@ -41,6 +41,7 @@ ADMIN_USER = "admin"
 ADMIN_PASS = "adminpw"
 ADMIN = (ADMIN_USER, ADMIN_PASS)
 BASE_REMOTE = "PS5Vault"
+CH_BASE = f"http://127.0.0.1:{WD_PORT}/dav/测试 基"
 
 WD_LOCK = threading.Lock()
 WD_DIRS = {""}
@@ -126,12 +127,16 @@ class WebDavHandler(BaseHTTPRequestHandler):
         return True
 
     def _rel(self):
-        path = urllib.parse.urlsplit(self.path).path
-        if path == "/dav":
-            raw = ""
-        elif path.startswith("/dav/"):
-            raw = path[len("/dav/"):]
-        else:
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        raw = None
+        for base in ("/dav/测试 基", "/dav"):
+            if path == base:
+                raw = ""
+                break
+            if path.startswith(base + "/"):
+                raw = path[len(base) + 1:]
+                break
+        if raw is None:
             return None
         return urllib.parse.unquote(raw.rstrip("/"))
 
@@ -399,20 +404,26 @@ def run(root):
     data_d = b"\xff\xd8\xff\xe0system-" + b"D" * 400
     data_e = b"\x00\x00\x00\x18ftypmp42" + b"V" * 5000
     data_f = b"\x00\x00\x00\x18ftypmp42" + b"W" * 900
+    jxr_data = (HERE / "fixtures" / "gradient.jxr").read_bytes()
     id_a = "photo/_PS5Vault/PPSA10001/alpha one.jpg"
     id_b = "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png"
     id_c = "photo/_PS5Vault/PPSA10002/neon.jpg"
     id_d = "photo/PPSA10003/system.jpg"
     id_e = "video/_PS5Vault/PPSA10001/clip one.mp4"
     id_f = "video/_PS5Vault/PPSA10002/deep/level/clip2.mp4"
+    id_g = "photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr"
+    id_h = "photo/PPSA10002/hdr only.jxr"
     write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", data_a)
     write(av / "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png", data_b)
     write(av / "photo/_PS5Vault/PPSA10002/neon.jpg", data_c)
     write(av / "photo/NPXS40087/PPSA10003/system.jpg", data_d)
     write(av / "video/_PS5Vault/PPSA10001/clip one.mp4", data_e)
     write(av / "video/_PS5Vault/PPSA10002/deep/level/clip2.mp4", data_f)
+    write(av / "photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr", jxr_data)
+    write(av / "photo/NPXS40087/PPSA10002/hdr only.jxr", jxr_data)
     write(av / "photo/_PS5Vault/PPSA10001/ignore.txt", b"not a capture")
     write(av / "thumbnails/photo/_PS5Vault/PPSA10001/alpha one.jpg.jpg", b"thumb-a")
+    write(av / "thumbnails/photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr.jxr", jxr_data)
 
     write(appmeta / "PPSA10001/param.json", b'{"titleId":"PPSA10001","titleName":"Starlight Odyssey"}')
     write(appmeta / "PPSA10001/icon0.png", b"\x89PNG\r\n\x1a\nicon-star")
@@ -477,7 +488,7 @@ def run(root):
         code, _, body = raw_request("GET", "/api/status", auth=ADMIN, timeout=2)
         if code == 200:
             j = json.loads(body)
-            if j.get("photos") == 4 and j.get("videos") == 2 and j.get("saves") == 3:
+            if j.get("photos") == 6 and j.get("videos") == 2 and j.get("saves") == 3:
                 return True
         return False
 
@@ -501,8 +512,8 @@ def run(root):
 
     # ---- captures API + static files ---------------------------------------------------------------------
     status = api("/api/status")
-    eq(status["version"], "1.0.0", "version")
-    eq(status["photos"], 4, "photo count")
+    eq(status["version"], "1.1.0", "version")
+    eq(status["photos"], 6, "photo count")
     eq(status["videos"], 2, "video count")
     eq(status["saves"], 3, "save count")
     eq(status["web"], True, "web status")
@@ -514,10 +525,12 @@ def run(root):
 
     caps = api("/api/captures")
     items = {it["id"]: it for it in caps["items"]}
-    eq(set(items), {id_a, id_b, id_c, id_d, id_e, id_f}, "capture ids")
+    eq(set(items), {id_a, id_b, id_c, id_d, id_e, id_f, id_g, id_h}, "capture ids")
     eq(items[id_a]["t"], "p", "photo type")
     eq(items[id_a]["th"], True, "thumbnail flag present")
     eq(items[id_b]["th"], False, "no thumbnail flag for B")
+    eq(items[id_g]["th"], True, "13.x .jxr.jxr thumbnail flag for G")
+    eq(items[id_h]["th"], False, "no thumbnail flag for H")
     eq(items[id_e]["t"], "v", "video type")
     eq(items[id_e]["g"], "PPSA10001", "video game id")
     eq(items[id_a]["s"], len(data_a), "size A")
@@ -525,14 +538,14 @@ def run(root):
     games = {g["id"]: g for g in caps["games"]}
     eq(set(games), {"PPSA10001", "PPSA10002", "PPSA10003"}, "game ids")
     eq(games["PPSA10001"]["name"], "Starlight Odyssey", "game title")
-    eq((games["PPSA10001"]["p"], games["PPSA10001"]["v"], games["PPSA10001"]["n"]), (2, 1, 3), "game counts")
+    eq((games["PPSA10001"]["p"], games["PPSA10001"]["v"], games["PPSA10001"]["n"]), (3, 1, 4), "game counts")
     eq(games["PPSA10001"]["icon"], True, "icon flag")
     eq(games["PPSA10002"]["icon"], False, "icon flag B")
     eq(games["PPSA10002"]["name"], "Neon Drift", "game title 2")
     eq(games["PPSA10003"]["name"], "Skyward Tactics", "legacy NPXS40087 capture game title")
     eq((games["PPSA10003"]["p"], games["PPSA10003"]["v"], games["PPSA10003"]["n"]), (1, 0, 1),
        "legacy NPXS40087 capture counts")
-    eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"], games["PPSA10002"]["n"]), (1, 1, 2), "game counts 2")
+    eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"], games["PPSA10002"]["n"]), (2, 1, 3), "game counts 2")
 
     def get_bytes(path):
         code, headers, body = raw_request("GET", path, auth=ADMIN)
@@ -541,6 +554,8 @@ def run(root):
     q_a = urllib.parse.quote(id_a, safe="/")
     q_b = urllib.parse.quote(id_b, safe="/")
     q_e = urllib.parse.quote(id_e, safe="/")
+    q_g = urllib.parse.quote(id_g, safe="/")
+    q_h = urllib.parse.quote(id_h, safe="/")
     code, headers, body = get_bytes("/f/" + q_a)
     eq(code, 200, "file A status")
     eq(body, data_a, "file A body")
@@ -548,8 +563,25 @@ def run(root):
     code, _, body = get_bytes("/f/" + q_e)
     eq(code, 200, "file E status")
     eq(body, data_e, "file E body")
+    code, headers, body = get_bytes("/f/" + q_g)
+    eq((code, body), (200, jxr_data), "JXR original is untouched for download/backup")
+    check(headers.get("Content-Type", "").startswith("image/jxr"), "JXR content type")
     code, _, body = get_bytes("/t/" + q_a)
     eq((code, body), (200, b"thumb-a"), "thumbnail A")
+    code, headers, body = get_bytes("/t/" + q_g)
+    eq(code, 200, "13.x .jxr.jxr thumbnail status")
+    check(headers.get("Content-Type", "").startswith("image/jpeg"), "JXR thumbnail is served as JPEG")
+    check(body.startswith(b"\xff\xd8") and body.endswith(b"\xff\xd9") and len(body) > 200,
+          "JXR thumbnail should decode to a complete JPEG")
+    code, headers, body = get_bytes("/t/" + q_h)
+    eq(code, 200, "JXR without thumbnail falls back to the original")
+    check(headers.get("Content-Type", "").startswith("image/jpeg") and body.startswith(b"\xff\xd8"),
+          "fallback JXR thumbnail is JPEG")
+    code, headers, body = get_bytes("/v/" + q_g)
+    eq(code, 200, "JXR lightbox preview status")
+    check(headers.get("Content-Type", "").startswith("image/jpeg"), "JXR lightbox is served as JPEG")
+    check(body.startswith(b"\xff\xd8") and body.endswith(b"\xff\xd9") and body != jxr_data,
+          "JXR lightbox decodes and tone-maps to JPEG")
     code, _, body = get_bytes("/t/" + q_e)
     eq(code, 404, "thumbnail missing for video")
     code, _, body = get_bytes("/icon/PPSA10001")
@@ -559,7 +591,7 @@ def run(root):
     eq(code, 404, "missing icon")
     code, _, _ = get_bytes("/f/photo/_PS5Vault/PPSA10001/ignore.txt")
     eq(code, 404, "non media file must not be served")
-    print("[ok] captures API + files + icons")
+    print("[ok] captures API + files + icons + JXR thumbnails/lightbox")
 
     # ---- saves API ----------------------------------------------------------------------------------------
     saves = api("/api/saves")
@@ -604,6 +636,15 @@ def run(root):
     check("auth_pass=" + ADMIN_PASS in text, "auth password preserved")
     print("[ok] WebDAV + Telegram connection tests, settings preserve secrets")
 
+    # A raw UTF-8/space path in the base WebDAV URL must be percent-encoded (not double-encoded).
+    r = api("/api/settings", form=[("webdav_url", CH_BASE)])
+    eq(r["ok"], True, f"save raw Chinese WebDAV base: {r}")
+    r = api("/api/test/webdav", form=[])
+    eq(r["ok"], True, f"WebDAV base URL with raw Chinese/space: {r}")
+    st = api("/api/status")
+    eq(st["webdav"]["url"], CH_BASE, "raw WebDAV URL is preserved for display")
+    print("[ok] WebDAV base URL with raw Chinese + space is normalized")
+
     # ---- WebDAV capture backup + dedup --------------------------------------------------------------------
     r = api("/api/backup/captures", form=[("ids", id_a), ("ids", id_e)])
     eq(r["ok"], True, f"start capture backup: {r}")
@@ -646,7 +687,7 @@ def run(root):
     r = api("/api/backup/captures", form=[("ids", x) for x in all_ids])
     eq(r["ok"], True, f"start backup all: {r}")
     j = wait_job("backup-captures")
-    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 6, 4, 2, 0), f"job all: {j}")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 8, 6, 2, 0), f"job all: {j}")
     expected_remote = {
         ra: modified_bigger,
         re_: data_e,
@@ -654,11 +695,13 @@ def run(root):
         BASE_REMOTE + "/captures/PPSA10002/neon.jpg": data_c,
         BASE_REMOTE + "/captures/PPSA10002/deep/level/clip2.mp4": data_f,
         BASE_REMOTE + "/captures/PPSA10003/system.jpg": data_d,
+        BASE_REMOTE + "/captures/PPSA10001/sub dir/中文 截图.jxr": jxr_data,
+        BASE_REMOTE + "/captures/PPSA10002/hdr only.jxr": jxr_data,
     }
     with WD_LOCK:
         for path, want in expected_remote.items():
             eq(WD_FILES.get(path), want, f"remote file {path}")
-        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 7, "total PUT count")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 9, "total PUT count")
     r = api("/api/backup/captures", form=[])
     eq(r["ok"], False, "empty capture selection should fail")
     print("[ok] WebDAV capture backup: upload, skip by name+size, overwrite changed size, nested/unicode paths")
@@ -682,17 +725,17 @@ def run(root):
     # ---- Telegram -----------------------------------------------------------------------------------------
     with TG_LOCK:
         uploads_before = len(TG_UPLOADS)
-    send_ids = [id_a, id_e, id_b]
+    send_ids = [id_a, id_e, id_b, id_g]
     r = api("/api/telegram", form=[("ids", x) for x in send_ids])
     eq(r["ok"], True, f"start telegram: {r}")
     j = wait_job("telegram")
-    sent_bytes = len(modified_bigger) + len(data_e) + len(data_b)
-    eq((j["state"], j["total"], j["uploaded"], j["failed"], j["bytes"]), ("done", 3, 3, 0, sent_bytes), f"tg job: {j}")
+    sent_bytes = len(modified_bigger) + len(data_e) + len(data_b) + len(jxr_data)
+    eq((j["state"], j["total"], j["uploaded"], j["failed"], j["bytes"]), ("done", 4, 4, 0, sent_bytes), f"tg job: {j}")
     with TG_LOCK:
         uploads = TG_UPLOADS[uploads_before:]
-    eq(len(uploads), 3, "telegram upload count")
+    eq(len(uploads), 4, "telegram upload count")
     by_name = {u["file"]["filename"]: u for u in uploads}
-    eq(set(by_name), {"alpha one.jpg", "clip one.mp4", "中文 图.png"}, "telegram filenames")
+    eq(set(by_name), {"alpha one.jpg", "clip one.mp4", "中文 图.png", "中文 截图.jpg"}, "telegram filenames")
     ph = by_name["alpha one.jpg"]
     eq((ph["method"], ph["file"]["field"], ph["file"]["data"]), ("sendPhoto", "photo", modified_bigger), "tg photo A")
     eq(ph["fields"].get("chat_id"), TG_CHAT, "tg chat id")
@@ -704,26 +747,38 @@ def run(root):
     eq((pv["method"], pv["file"]["field"], pv["file"]["data"]), ("sendVideo", "video", data_e), "tg video E")
     eq(pv["fields"].get("supports_streaming"), "true", "tg video streaming flag")
     check("Starlight Odyssey" in pv["fields"].get("caption", ""), "tg caption video")
+    pj = by_name["中文 截图.jpg"]
+    eq((pj["method"], pj["file"]["field"]), ("sendPhoto", "photo"), "tg JXR G is converted and sent as a photo")
+    check(pj["file"]["data"].startswith(b"\xff\xd8") and pj["file"]["data"].endswith(b"\xff\xd9"),
+          "tg JXR upload is a JPEG, not the raw .jxr bytes")
+    check("Starlight Odyssey" in pj["fields"].get("caption", ""), "tg caption JXR")
     st = api("/api/status")
-    eq(st["sent"], 3, "sent counter after telegram job")
-    print("[ok] Telegram: photo, PNG, video multipart uploads with captions and chat id")
+    eq(st["sent"], 4, "sent counter after telegram job")
+    print("[ok] Telegram: photo, PNG, JXR→JPEG, video multipart uploads with captions and chat id")
 
     # ---- delete --------------------------------------------------------------------------------------------
-    r = api("/api/delete", form=[("ids", id_d), ("ids", id_b)])
-    eq((r["ok"], r["deleted"], r["failed"]), (True, 2, 0), f"delete: {r}")
+    r = api("/api/delete", form=[("ids", id_d), ("ids", id_b), ("ids", id_g)])
+    eq((r["ok"], r["deleted"], r["failed"]), (True, 3, 0), f"delete: {r}")
     check(not (av / "photo/NPXS40087/PPSA10003/system.jpg").exists(), "D file deleted")
     check(not (av / "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png").exists(), "B file deleted")
+    check(not (av / "photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr").exists(), "G JXR file deleted")
+    check(not (av / "thumbnails/photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr.jxr").exists(),
+          "G .jxr.jxr thumbnail deleted")
     check((av / "photo/_PS5Vault/PPSA10001/alpha one.jpg").exists(), "other file kept")
     caps = api("/api/captures")
-    eq({it["id"] for it in caps["items"]}, {id_a, id_c, id_e, id_f}, "capture ids after delete")
+    eq({it["id"] for it in caps["items"]}, {id_a, id_c, id_e, id_f, id_h}, "capture ids after delete")
     games = {g["id"]: g for g in caps["games"]}
     eq(set(games), {"PPSA10001", "PPSA10002"}, "games after delete")
     eq((games["PPSA10001"]["p"], games["PPSA10001"]["v"]), (1, 1), "counts after delete")
-    eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"]), (1, 1), "counts after delete 2")
+    eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"]), (2, 1), "counts after delete 2")
     st = api("/api/status")
-    eq((st["photos"], st["videos"], st["saves"]), (2, 2, 3), "status counts after delete")
+    eq((st["photos"], st["videos"], st["saves"]), (3, 2, 3), "status counts after delete")
     code, _, _ = get_bytes("/f/" + q_b)
     eq(code, 404, "deleted file must be gone")
+    code, _, _ = get_bytes("/t/" + q_g)
+    eq(code, 404, "deleted JXR thumbnail must be gone")
+    code, _, _ = get_bytes("/v/" + q_g)
+    eq(code, 404, "deleted JXR photo preview must be gone")
     r = api("/api/delete", form=[("ids", id_b)])
     eq((r["ok"], r["deleted"], r["failed"]), (False, 0, 1), f"deleting missing file: {r}")
     r = api("/api/delete", form=[])
