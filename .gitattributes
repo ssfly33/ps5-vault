@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.png binary
+*.dds binary
+*.prx binary
+*.pem text eol=lf
+*.ttf binary
+*.otf binary

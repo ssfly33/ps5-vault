@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           make -j"$(nproc)"
-          ls -lh build/ps5/PS5Vault.elf build/ps5/PS5Vault-helper.elf build/app/eboot.bin
+          ls -lh build/ps5/PS5Vault.elf build/ps5/PS5Vault-helper.elf build/app/PPSA99188/eboot.bin
 
       - name: Upload ELF artifacts
         uses: actions/upload-artifact@v4
