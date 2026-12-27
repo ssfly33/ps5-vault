@@ -443,7 +443,7 @@ body.selecting-media .tile-check,.tile.sel .tile-check{opacity:1;pointer-events:
         </div>
         <div class="fields">
           <div class="field full"><label for="wdUrl">WebDAV 地址</label><input class="inp" id="wdUrl" type="url" inputmode="url" placeholder="http://192.168.1.10:5244/dav" autocomplete="off" spellcheck="false"></div>
-          <div class="field"><label for="wdDir">网盘根目录</label><input class="inp" id="wdDir" type="text" placeholder="PS5Vault" autocomplete="off" spellcheck="false"><div class="tip">截图存到 &lt;目录&gt;/captures/游戏名/，存档存到 &lt;目录&gt;/saves/…</div></div>
+          <div class="field"><label for="wdDir">网盘根目录</label><input class="inp" id="wdDir" type="text" placeholder="PS5Vault" autocomplete="off" spellcheck="false"><div class="tip">截图存到 &lt;目录&gt;/captures/&lt;游戏 Title ID&gt;/，存档存到 &lt;目录&gt;/saves/…</div></div>
           <div class="field"><label for="wdUser">用户名</label><input class="inp" id="wdUser" type="text" autocomplete="username" spellcheck="false"></div>
           <div class="field"><label for="wdPass">密码 <span class="pw-state" id="wdPassState"></span></label><input class="inp" id="wdPass" type="password" placeholder="留空表示不修改" autocomplete="new-password"><label class="check"><input id="wdClear" type="checkbox"> 清除已保存的 WebDAV 密码</label></div>
           <div class="field full" style="grid-column:1/-1"><div class="set-actions" style="margin-top:0"><button class="btn" id="testWdBtn" type="button"><svg class="i" viewBox="0 0 24 24"><use href="#i-link"/></svg>保存并测试 WebDAV</button><span class="set-msg" id="wdTestMsg"></span></div></div>
