@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest">下载 Release</a> ·
+  <a href="https://github.com/ssfly33/ps5-vault/releases/latest">下载 Release</a> ·
   <a href="#安装到-ps5">安装</a> ·
   <a href="#使用说明">使用</a> ·
   <a href="#从源码构建">构建</a>
@@ -55,7 +55,7 @@
 
 ### 步骤
 
-1. 从 [Releases](../../releases) 下载 **`PS5Vault.elf`**（如果发布包是 zip，解压后使用其中的 `PS5Vault.elf`）。
+1. 从 [Releases](https://github.com/ssfly33/ps5-vault/releases) 下载 **`PS5Vault.elf`**（如果发布包是 zip，解压后使用其中的 `PS5Vault.elf`）。
 2. 用 Payload Manager、etaHEN 的 payload 注入功能或 `elfldr` 发送该文件。
 3. 首次运行会：
    - 安装应用到 `/data/homebrew/PPSA99188`；
@@ -134,7 +134,7 @@
 | `.mp4` | `sendVideo`（开启 `supports_streaming`） | ≤ 50 MB |
 | 其他（包括 `.webm`） | `sendDocument` | ≤ 50 MB |
 
-超过 50 MB 的视频/文件会直接失败并写入任务日志；所有发送任务共用 Bot API 的上传限制。字幕为游戏名与文件名（截断到 800 个 UTF-8 字节）。Telegram 会话 ID 与机器人令牌保存在主机配置中，请像保护其他凭据一样保护 PS5 存储。
+超过 50 MB 的视频/文件会直接失败并写入任务日志；所有发送任务共用 Bot API 的上传限制。说明文字（caption）为游戏名与文件名（截断到 800 个 UTF-8 字节）。Telegram 会话 ID 与机器人令牌保存在主机配置中，请像保护其他凭据一样保护 PS5 存储。
 
 ### 3. 游戏存档
 
