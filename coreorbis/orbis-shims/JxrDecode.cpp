@@ -6,6 +6,15 @@
 #include <windowsmediaphoto.h>
 #include <JXRGlue.h>
 
+// jxrlib's legacy headers define lowercase min/max macros which break the C++
+// standard library headers included below.
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
 #include <jpeglib.h>
 
 #include <algorithm>
