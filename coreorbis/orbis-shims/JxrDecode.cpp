@@ -3,20 +3,8 @@
 // reference jxrlib API.
 #include "JxrDecode.h"
 
-#include <windowsmediaphoto.h>
-#include <JXRGlue.h>
-
-// jxrlib's legacy headers define lowercase min/max macros which break the C++
-// standard library headers included below.
-#ifdef min
-#undef min
-#endif
-#ifdef max
-#undef max
-#endif
-
-#include <jpeglib.h>
-
+// Include all C++ headers before the legacy jxrlib headers: they define SAL
+// macros such as __valid which clash with libstdc++ internals.
 #include <algorithm>
 #include <cmath>
 #include <csetjmp>
@@ -27,6 +15,20 @@
 #include <fstream>
 #include <mutex>
 #include <vector>
+
+#include <windowsmediaphoto.h>
+#include <JXRGlue.h>
+
+// jxrlib's legacy headers define lowercase min/max macros which break the
+// std::min/max calls below.
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
+#include <jpeglib.h>
 
 namespace vault
 {
@@ -535,7 +537,8 @@ bool JxrToJpeg(const std::string& path, int maxWidth, std::string& jpeg, std::st
 		err = "JXR 文件大小无效";
 		return false;
 	}
-	std::vector<unsigned char> data(size_t(sz));
+	std::vector<unsigned char> data;
+	data.resize(static_cast<size_t>(sz));
 	if (!f.read(reinterpret_cast<char*>(data.data()), sz))
 	{
 		err = "读取 JXR 文件失败";
