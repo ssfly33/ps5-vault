@@ -412,7 +412,9 @@ std::string RelUnderGame(const std::string& id)
 		return BaseName(id);
 	const std::string first = id.substr(a + 1, b - a - 1);
 	if (first.empty() || first[0] != '_')
-		return c == std::string::npos ? "" : id.substr(c + 1);
+		// Legacy NPXS40087 items look like "photo/<game>/<relative path>": the game is the second
+		// component and everything after it belongs under the game folder.
+		return id.substr(b + 1);
 	return c == std::string::npos ? id.substr(b + 1) : id.substr(c + 1);
 }
 
