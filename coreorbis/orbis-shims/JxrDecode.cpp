@@ -182,7 +182,7 @@ bool DecodeBuffer(const unsigned char* data, size_t size, int maxWidth, int& out
 	// jxrlib reports cChannel = the three colour channels for RGB-only formats, but some of those
 	// formats (64bppRGBHalf, 128bppRGBFloat, ...) pad every pixel to 32 bits per channel. Only the
 	// colour channels are read; the trailing padding is stepped over via bytesPer.
-	const int needed = kind == 0 ? 3 : kind == 1 ? channels * 2 : channels * (half ? 2 : 4);
+	const int needed = kind == 0 ? 3 : kind == 1 ? (bits == 10 ? 4 : channels * 2) : channels * (half ? 2 : 4);
 	if (bytesPer < 3 || bytesPer < needed || (kind == 1 && bits == 10 && bytesPer != 4))
 	{
 		cleanup();
