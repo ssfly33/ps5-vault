@@ -49,7 +49,7 @@
 
 ## 安装到 PS5
 
-> **兼容性说明：** 磁贴格式（纯网页图标 + `deeplinkUri`）与 PS5 自己的网页快捷方式，以及社区 Payload Manager 的浏览器入口一致。网页磁贴安装通过系统 `AppInstUtil` 完成，并针对未导出 `AppInstallTitleDir` 的 `13.x` 固件回退到 `AppInstallAll`。本项目在 CI 中编译并运行主机侧 API 端到端测试；**真实 13.60 主机的安装结果请以你的 PS5 为准**，安装失败的详情会写入 `/data/ps5vault/logs/installer.log`。
+> **兼容性说明：** 磁贴格式（纯网页图标 + `deeplinkUri`）与 PS5 自己的网页快捷方式，以及社区 Payload Manager 的浏览器入口一致。网页磁贴安装通过系统 `AppInstUtil` 完成，并针对未导出 `AppInstallTitleDir` 的 `13.x` 固件回退到 `AppInstallAll`。已在 **13.60 实机**验证：磁贴文件写入与 `AppInstallAll` 注册成功，helper 识别到主机真实 `.jxr` 截图（含 4K HDR 截图的 10-bit 打包格式），网页缩略图和 2560 像素预览均能正常显示。安装与运行详情见 `/data/ps5vault/logs/installer.log` 和 `helper.log`。
 
 ### 前置条件
 
@@ -178,13 +178,15 @@
 
 - **需要 helper 运行**：网页磁贴本身不包含后台服务。PS5 重启后需再次运行 `PS5Vault.elf` / `PS5Vault-helper.elf`，或把 helper 加入你的开机自动加载配置。
 - **JXR 预览是转码而非原生显示**：PS5 浏览器不支持 JPEG XR，本程序将 `.jxr` 按 HDR PQ → Rec.709 → SDR 的管线映射后输出 JPEG（预览最大 2560 像素宽、缩略图 640 像素宽），极端高亮和色彩可能与主机 HDR 输出略有差异。原文件不受影响。
+- **首次预览较慢**：每张 JXR 缩略图首次打开时需要主机现场解码，12 张截图在 13.60 上首次加载约需二十多秒；之后在 helper 本次运行期间会命中内存缓存（同一张图约 5–15 毫秒）。helper 重启后缓存清空。
 - **不转码视频**：上传/发送的是原始文件。PS5 录制的 MP4 可正常备份和播放；`.webm` 可能无法被部分手机浏览器或 Telegram 客户端直接播放，Telegram 会将其作为文件发送。原版 Captures 的 WebM→MP4 转码功能已被移除。
 - **存档仅备份**：不支持恢复、云同步合并或删除远端存档。
 - **删除不可恢复**：页面上的删除会直接从 PS5 文件系统移除文件；已上传到 WebDAV 或已发送到 Telegram 的副本不受影响。
 - **WebDAV 去重只看名称与大小**：不做哈希或时间戳校验，见上文说明。
 - **Telegram 受 Bot API 限制**：超过当前 Bot API 上传上限的文件无法发送；JXR 会先转码，失败时不会回退发送原文件。
 - **端口与服务**：网页管理器监听 `8090`（局域网），控制端口 `9095` 只监听本机回环地址。
-- **自动验证范围**：项目在 GitHub Actions 中验证 PS5 ELF 编译和主机侧 API 端到端测试；首次在真实 PS5 上使用时，请先确认你的破解环境能够运行自制 payload 并允许 helper 访问 `/data` 与采集目录。
+- **升级 helper**：后台 helper 启动后不会自行退出。安装新版本前请先重启 PS5（或停止旧的 helper 进程），否则旧的 helper 会继续占用 `8090/9094`，新的 helper 会直接退出，页面仍然由旧代码提供。也可以由 ELF 加载器选择“启动新进程”并重启主机后再试。
+- **自动验证范围**：项目在 GitHub Actions 中验证 PS5 ELF 编译和主机侧 API 端到端测试；核心的网页磁贴注册、真实 4K HDR JXR 截图显示已在 13.60 实机验证。你仍需要确认自己的破解环境能够运行自制 payload，并允许 helper 访问 `/data` 与采集目录。
 
 ## 从源码构建
 
