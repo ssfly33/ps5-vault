@@ -104,17 +104,16 @@ bool OrbisPathsInit()
 	return OrbisMkdirs(OrbisDir("logs")) && OrbisMkdirs(OrbisDir("tmp"));
 }
 
-bool OrbisLogOpen(const char* name)
+void OrbisLogOpen(const char* name)
 {
 	std::lock_guard<std::mutex> lock(g_logMutex);
 	if (g_logFile)
-		return true;
+		return;
 	std::string path = OrbisDir("logs");
 	path += "/";
 	path += (name && *name) ? name : "host";
 	path += ".log";
 	g_logFile = std::fopen(path.c_str(), "a");
-	return g_logFile != nullptr;
 }
 
 void OrbisLog(const char* fmt, ...)
