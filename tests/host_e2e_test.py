@@ -430,6 +430,7 @@ def run(root):
     write(appmeta / "PPSA10002/param.json", b'{"titleId":"PPSA10002","titleName":"Neon Drift"}')
     write(appmeta / "CUSA20001/param.json", b'{"titleId":"CUSA20001","titleName":"Pixel Racer"}')
     # Manual title override for one game; also exercises SafeFolderName on a remote folder name.
+    confdir.mkdir(parents=True, exist_ok=True)
     (confdir / "games.tsv").write_text("# TID<TAB>name overrides\nPPSA10002\tNeon: Drift?\n", encoding="utf-8")
 
     save_p1 = home / "10000001/savedata_prospero/PPSA10001"

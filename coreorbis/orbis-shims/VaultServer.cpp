@@ -568,12 +568,10 @@ std::string OverrideGameName(const std::string& tid)
 	if (!f)
 		return "";
 	std::string found;
-	char* line = nullptr;
-	size_t cap = 0;
-	ssize_t n;
-	while ((n = getline(&line, &cap, f)) > 0)
+	char line[4096];
+	while (fgets(line, sizeof(line), f))
 	{
-		std::string s = Trim(std::string(line, size_t(n)));
+		std::string s = Trim(std::string(line));
 		if (s.empty() || s[0] == '#')
 			continue;
 		const size_t tab = s.find('\t');
@@ -585,7 +583,6 @@ std::string OverrideGameName(const std::string& tid)
 			break;
 		}
 	}
-	free(line);
 	fclose(f);
 	return found;
 }

@@ -11,3 +11,5 @@ vault_helper_elf_begin:
 .global vault_helper_elf_end
 vault_helper_elf_end:
 .previous
+
+.section .note.GNU-stack,"",@progbits

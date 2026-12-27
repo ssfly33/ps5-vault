@@ -11,3 +11,5 @@ ps5_titledb_begin:
 .global ps5_titledb_end
 ps5_titledb_end:
 .previous
+
+.section .note.GNU-stack,"",@progbits
