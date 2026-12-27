@@ -46,6 +46,8 @@
 
 ## 安装到 PS5
 
+> **兼容性说明：** 本项目的原生应用壳、安装器与 helper 架构沿用自 Captures for PS5；上游在 **13.00** 固件上测试过。本项目已在 CI 中通过编译和主机侧 API 端到端测试，但尚未在真实 **13.60** 主机上验证。你的环境只要能运行自制 payload（elfldr / etaHEN），通常即可安装；若遇到问题，请查看 `/data/ps5vault/logs/` 中的日志。
+
 ### 前置条件
 
 - 已破解的 PS5，并且当前环境可以运行自制 payload（例如通过 **etaHEN / Payload Manager / elfldr**）。
