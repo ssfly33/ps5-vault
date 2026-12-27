@@ -13,8 +13,8 @@
 #   2. build/ps5/PS5Vault.elf         installer + helper, with the tile files and jxrlib built in
 
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
-VERSION ?= 1.1.0
-TITLE_ID ?= PPSA99188
+VERSION ?= 1.2.0
+TITLE_ID ?= PSVL00001
 APP_OUT := build/app/$(TITLE_ID)
 
 .DEFAULT_GOAL := all
@@ -24,6 +24,7 @@ HELPER_SRC := coreorbis/orbis-shims/orbis_paths.cpp coreorbis/orbis-shims/Prospe
 	coreorbis/orbis-shims/ProsperoHelper.cpp coreorbis/orbis-shims/ProsperoCrash.cpp \
 	coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp
 CA_SRC := coreorbis/orbis-shims/vault_ca.S
+TITLE_DB_SRC := coreorbis/orbis-shims/titledb.S
 INSTALLER_SRC := installer/installer_main.cpp $(HELPER_SRC) coreorbis/orbis-shims/ProsperoInstall.cpp
 
 # JPEG XR decoder (jxrlib, New BSD). Only the 22 files used by the decoder are built; the encoder tests and x86
@@ -65,10 +66,16 @@ $(PS5_OUT)/orbis-shims/vault_ca.o: coreorbis/orbis-shims/vault_ca.S coreorbis/or
 $(PS5_OUT)/installer/helper_main.o: EXTRA_FLAGS = -DGENPLUS_HELPER_ONLY
 
 JXR_OBJ := $(patsubst %.c,$(PS5_OUT)/%.o,$(JXR_C_SRC))
+TITLE_DB_OBJ := $(patsubst %.S,$(PS5_OUT)/%.o,$(TITLE_DB_SRC))
 HELPER_OBJ := $(PS5_OUT)/installer/helper_main.o $(patsubst %.cpp,$(PS5_OUT)/%.o,$(HELPER_SRC))
 CA_OBJ := $(patsubst %.S,$(PS5_OUT)/%.o,$(CA_SRC))
-HELPER_OBJ += $(CA_OBJ) $(JXR_OBJ)
-INSTALLER_OBJ := $(patsubst %.cpp,$(PS5_OUT)/%.o,$(INSTALLER_SRC)) $(CA_OBJ) $(JXR_OBJ)
+HELPER_OBJ += $(CA_OBJ) $(JXR_OBJ) $(TITLE_DB_OBJ)
+INSTALLER_OBJ := $(patsubst %.cpp,$(PS5_OUT)/%.o,$(INSTALLER_SRC)) $(CA_OBJ) $(JXR_OBJ) $(TITLE_DB_OBJ)
+HELPER_DATA_OBJ := $(PS5_OUT)/orbis-shims/helper_data.o
+INSTALLER_OBJ += $(HELPER_DATA_OBJ)
+
+$(TITLE_DB_OBJ): deps/titledb/ps5_titles.tsv
+$(HELPER_DATA_OBJ): build/ps5/PS5Vault-helper.elf
 
 all: $(PS5_OUT)/PS5Vault.elf $(PS5_OUT)/PS5Vault-helper.elf
 
@@ -109,7 +116,7 @@ app: tile
 
 $(APP_OUT)/sce_sys/param.json: app/sce_sys/param.json
 	@mkdir -p $(dir $@)
-	sed 's/PPSA99232/$(TITLE_ID)/g' $< > $@
+	sed -E 's/PPSA99232|PPSA99188|PSVL00001/$(TITLE_ID)/g' $< > $@
 
 $(APP_OUT)/sce_sys/%: app/sce_sys/%
 	@mkdir -p $(dir $@)

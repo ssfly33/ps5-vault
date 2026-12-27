@@ -12,7 +12,7 @@
 #include <string>
 
 #ifndef GENPLUS_TITLE_ID
-#define GENPLUS_TITLE_ID "PPSA99188"
+#define GENPLUS_TITLE_ID "PSVL00001"
 #endif
 
 struct EmbeddedAppFile

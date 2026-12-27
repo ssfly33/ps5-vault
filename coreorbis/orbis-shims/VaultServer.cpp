@@ -46,8 +46,16 @@
 #include <vector>
 
 #ifndef GENPLUS_PS5_VERSION
-#define GENPLUS_PS5_VERSION "1.1.0"
+#define GENPLUS_PS5_VERSION "1.2.0"
 #endif
+
+// The PS5 title database embedded by coreorbis/orbis-shims/titledb.S. Weak so host builds and tools that do not
+// link the table keep working.
+extern "C"
+{
+	extern const char ps5_titledb_begin[] __attribute__((weak));
+	extern const char ps5_titledb_end[] __attribute__((weak));
+}
 
 namespace captures
 {
@@ -411,21 +419,6 @@ std::string GameOf(const std::string& id)
 	return c == std::string::npos ? first : id.substr(b + 1, c - b - 1);
 }
 
-// The path below the game folder in an id: "photo/PPSA.../0f4/x.jpg" -> "0f4/x.jpg",
-// "photo/_QkVidEdt/PPSA.../0f4/x.mp4" -> "0f4/x.mp4", "video/_QkVidEdt/x.mp4" -> "x.mp4".
-std::string RelUnderGame(const std::string& id)
-{
-	const size_t a = id.find('/'), b = id.find('/', a + 1), c = id.find('/', b + 1);
-	if (b == std::string::npos)
-		return BaseName(id);
-	const std::string first = id.substr(a + 1, b - a - 1);
-	if (first.empty() || first[0] != '_')
-		// Legacy NPXS40087 items look like "photo/<game>/<relative path>": the game is the second
-		// component and everything after it belongs under the game folder.
-		return id.substr(b + 1);
-	return c == std::string::npos ? id.substr(b + 1) : id.substr(c + 1);
-}
-
 bool Ext(const std::string& n, std::initializer_list<const char*> exts)
 {
 	const std::string lower = Lower(n);
@@ -567,6 +560,97 @@ std::string Ps4Title(const std::string& tid)
 	return "";
 }
 
+// Optional per-console overrides: <OrbisRoot()>/games.tsv, one "TITLE_ID<TAB>Name" per line, # comments allowed.
+// It is read lazily with the game name cache, so editing it takes effect after the helper restarts.
+std::string OverrideGameName(const std::string& tid)
+{
+	FILE* f = fopen((OrbisRoot() + "/games.tsv").c_str(), "rb");
+	if (!f)
+		return "";
+	std::string found;
+	char* line = nullptr;
+	size_t cap = 0;
+	ssize_t n;
+	while ((n = getline(&line, &cap, f)) > 0)
+	{
+		std::string s = Trim(std::string(line, size_t(n)));
+		if (s.empty() || s[0] == '#')
+			continue;
+		const size_t tab = s.find('\t');
+		if (tab == std::string::npos)
+			continue;
+		if (Trim(s.substr(0, tab)) == tid)
+		{
+			found = Trim(s.substr(tab + 1));
+			break;
+		}
+	}
+	free(line);
+	fclose(f);
+	return found;
+}
+
+// Title names from the bundled andshrew/PlayStation-Titles snapshot (MIT). Lines are "TITLE_ID<TAB>Name".
+std::string TitledbLookup(const std::string& tid)
+{
+	const uintptr_t begin = reinterpret_cast<uintptr_t>(ps5_titledb_begin);
+	const uintptr_t end = reinterpret_cast<uintptr_t>(ps5_titledb_end);
+	if (!begin || !end || end <= begin)
+		return "";
+	const char* p = reinterpret_cast<const char*>(begin);
+	const char* const e = reinterpret_cast<const char*>(end);
+	while (p < e)
+	{
+		const char* nl = static_cast<const char*>(memchr(p, '\n', size_t(e - p)));
+		const char* line_end = nl ? nl : e;
+		const char* tab = static_cast<const char*>(memchr(p, '\t', size_t(line_end - p)));
+		if (tab && size_t(tab - p) == tid.size() && memcmp(p, tid.data(), tid.size()) == 0)
+			return Trim(std::string(tab + 1, size_t(line_end - tab - 1)));
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	return "";
+}
+
+// A folder name that is safe on Windows, SMB and WebDAV servers. Titles are kept, path separators and Windows
+// reserved characters become '_', and an empty or dot-only result falls back to "Unknown".
+std::string SafeFolderName(const std::string& name)
+{
+	std::string out;
+	out.reserve(name.size());
+	for (unsigned char c : name)
+	{
+		if (c < 0x20 || c == 0x7f)
+			out += ' ';
+		else if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+				 c == '|')
+			out += '_';
+		else
+			out += char(c);
+	}
+	out = Trim(out);
+	size_t a = 0;
+	while (a < out.size() && (out[a] == ' ' || out[a] == '.'))
+		a++;
+	while (!out.empty() && (out.back() == ' ' || out.back() == '.'))
+		out.pop_back();
+	out = out.substr(a);
+	if (out.size() > 180)
+	{
+		size_t cut = 180;
+		while (cut > 0 && (uint8_t(out[cut]) & 0xC0) == 0x80)
+			cut--;
+		out.resize(cut);
+		out = Trim(out);
+		while (!out.empty() && (out.back() == ' ' || out.back() == '.'))
+			out.pop_back();
+	}
+	if (out.empty() || out == "." || out == "..")
+		out = "Unknown";
+	return out;
+}
+
 std::string GameName(const std::string& tid)
 {
 	static std::mutex lock;
@@ -589,28 +673,40 @@ std::string GameName(const std::string& tid)
 	else
 	{
 		name = tid.rfind("NPXS", 0) == 0 ? "PS5" : tid;
-		for (const std::string& p : {AppMetaRoot() + "/" + tid + "/param.json",
-									 "/system_ex/app/" + tid + "/sce_sys/param.json"})
-			if (FILE* f = fopen(p.c_str(), "rb"))
-			{
-				std::string j;
-				char buf[8192];
-				size_t n;
-				while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && j.size() < 262144)
-					j.append(buf, n);
-				fclose(f);
-				const size_t k = j.find("\"titleName\"");
-				if (k != std::string::npos)
+		const std::string override_name = OverrideGameName(tid);
+		if (!override_name.empty())
+			name = override_name;
+		else
+		{
+			for (const std::string& p : {AppMetaRoot() + "/" + tid + "/param.json",
+										 "/system_ex/app/" + tid + "/sce_sys/param.json"})
+				if (FILE* f = fopen(p.c_str(), "rb"))
 				{
-					const size_t q1 = j.find('"', j.find(':', k) + 1);
-					const size_t q2 = q1 == std::string::npos ? q1 : j.find('"', q1 + 1);
-					if (q2 != std::string::npos && q2 > q1 + 1)
+					std::string j;
+					char buf[8192];
+					size_t n;
+					while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && j.size() < 262144)
+						j.append(buf, n);
+					fclose(f);
+					const size_t k = j.find("\"titleName\"");
+					if (k != std::string::npos)
 					{
-						name = j.substr(q1 + 1, q2 - q1 - 1);
-						break;
+						const size_t q1 = j.find('"', j.find(':', k) + 1);
+						const size_t q2 = q1 == std::string::npos ? q1 : j.find('"', q1 + 1);
+						if (q2 != std::string::npos && q2 > q1 + 1)
+						{
+							name = j.substr(q1 + 1, q2 - q1 - 1);
+							break;
+						}
 					}
 				}
-			}
+		}
+		if ((name == tid || (tid.rfind("NPXS", 0) == 0 && name == "PS5")) && override_name.empty())
+		{
+			const std::string db = TitledbLookup(tid);
+			if (!db.empty())
+				name = db;
+		}
 		if (name == tid && tid.rfind("CUSA", 0) == 0)
 		{
 			const std::string t = Ps4Title(tid);
@@ -932,6 +1028,24 @@ size_t CurlWrite(char* p, size_t s, size_t n, void* u)
 size_t CurlRead(char* p, size_t s, size_t n, void* u)
 {
 	return fread(p, 1, s * n, static_cast<FILE*>(u));
+}
+
+struct MemReader
+{
+	const std::string* data;
+	size_t off;
+};
+
+size_t CurlReadMem(char* p, size_t s, size_t n, void* u)
+{
+	MemReader* r = static_cast<MemReader*>(u);
+	const size_t want = s * n;
+	const size_t left = r->data->size() - r->off;
+	const size_t take = want < left ? want : left;
+	if (take)
+		memcpy(p, r->data->data() + r->off, take);
+	r->off += take;
+	return take;
 }
 
 bool IsHttpUrl(const std::string& u)
@@ -1478,6 +1592,43 @@ bool DavPutFile(const Config& c, const std::string& effRel, const LocalFile& f, 
 	return true;
 }
 
+// Uploads bytes already in memory. Used for JPEGs converted from JXR captures, so the upload has the same dedup
+// and atomic WebDAV semantics as an ordinary file.
+bool DavPutMemory(const Config& c, const std::string& effRel, const std::string& data, std::string& err)
+{
+	CURL* h = curl_easy_init();
+	if (!h)
+	{
+		err = "curl init failed";
+		return false;
+	}
+	CurlInit(h, c, false);
+	const std::string url = DavUrl(c, effRel, false);
+	curl_slist* headers = nullptr;
+	headers = curl_slist_append(headers, "Expect:");
+	headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+	MemReader reader{&data, 0};
+	curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
+	curl_easy_setopt(h, CURLOPT_READFUNCTION, CurlReadMem);
+	curl_easy_setopt(h, CURLOPT_READDATA, &reader);
+	curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, curl_off_t(data.size()));
+	curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
+	curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+	long status = 0;
+	std::string body, e;
+	const CURLcode r = CurlPerformText(h, status, body, e);
+	curl_slist_free_all(headers);
+	curl_easy_cleanup(h);
+	if (r != CURLE_OK || (status != 200 && status != 201 && status != 204))
+	{
+		err = CurlFail(r, status, body, e);
+		return false;
+	}
+	return true;
+}
+
 bool TestWebDav(const Config& c, std::string& message)
 {
 	if (!IsHttpUrl(c.webdav_url))
@@ -1930,9 +2081,24 @@ bool JobUploadOne(const Config& c, DavCache& cache, const std::string& remoteRel
 	return true;
 }
 
-std::string RemoteGame(const std::string& game)
+bool JobUploadOneMem(const Config& c, DavCache& cache, const std::string& remoteRel, const std::string& data,
+	bool& skipped, std::string& err)
 {
-	return IsValidTid(game) ? game : std::string("Other");
+	skipped = false;
+	const std::string dir = DirOf(remoteRel), name = BaseName(remoteRel);
+	if (!GetDirListing(c, cache, dir, "", err))
+		return false;
+	std::map<std::string, RemoteEntry>& files = cache.dirs[dir];
+	const auto it = files.find(name);
+	if (it != files.end() && (it->second.size < 0 || it->second.size == (long long)data.size()))
+	{
+		skipped = true;
+		return true;
+	}
+	if (!DavPutMemory(c, remoteRel, data, err))
+		return false;
+	files[name].size = (long long)data.size();
+	return true;
 }
 
 void JobBackupCaptures(const std::vector<std::string>& ids)
@@ -1964,26 +2130,50 @@ void JobBackupCaptures(const std::vector<std::string>& ids)
 	for (const CaptureTask& t : tasks)
 	{
 		const std::string name = BaseName(t.file.rel);
-		JobSetCurrent(name);
-		const std::string rel = JoinRel(JoinRel(JoinRel(base, "captures"), RemoteGame(t.item.game)),
-			RelUnderGame(t.item.id));
+		const bool is_jxr = Ext(name, {".jxr"});
+		const std::string out_name = is_jxr ? name.substr(0, name.size() - 4) + ".jpg" : name;
+		// One folder per game (named, not a title id), directly under the chosen WebDAV root. No captures/, date
+		// or hex-id folders: <root>/<Game Name>/<file>.
+		const std::string rel = JoinRel(JoinRel(base, SafeFolderName(GameName(t.item.game))), out_name);
+		JobSetCurrent(out_name);
 		bool sk = false;
 		std::string e;
-		if (!JobUploadOne(c, cache, rel, t.file, sk, e))
+		bool ok = false;
+		long long sent = t.file.size;
+		if (is_jxr)
+		{
+			std::string jpeg;
+			if (!vault::JxrToJpeg(t.file.path, 3840, jpeg, e))
+			{
+				ok = false;
+				if (e.empty())
+					e = "JXR 转码失败";
+				else
+					e = "JXR 转码失败: " + e;
+			}
+			else
+			{
+				sent = (long long)jpeg.size();
+				ok = JobUploadOneMem(c, cache, rel, jpeg, sk, e);
+			}
+		}
+		else
+			ok = JobUploadOne(c, cache, rel, t.file, sk, e);
+		if (!ok)
 		{
 			failed++;
-			JobLog("上传失败: " + name + ": " + e);
+			JobLog("上传失败: " + out_name + ": " + e);
 		}
 		else if (sk)
 		{
 			skipped++;
-			JobLog("网盘已存在，跳过: " + name);
+			JobLog("网盘已存在，跳过: " + out_name);
 		}
 		else
 		{
 			uploaded++;
-			bytes += t.file.size;
-			JobLog("上传完成: " + name + " (" + SizeStr(t.file.size) + ")");
+			bytes += sent;
+			JobLog("上传完成: " + out_name + " (" + SizeStr(sent) + ")" + (is_jxr ? " [JXR 转 JPG]" : ""));
 		}
 		done++;
 		JobProgress(total, done, uploaded, skipped, failed, bytes);

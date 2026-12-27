@@ -18,7 +18,7 @@
 
 从 **1.1.0** 起，它改为一个**装在 PS5 媒体页面（Media）的网页磁贴**：和 Web File Manager / Payload Manager 的网页入口类似，打开磁贴会直接在 PS5 自带浏览器里进入本机网页管理器；手机或电脑连接同一局域网后访问 `http://<PS5 IP>:8090/` 即可操作。安装与配置由一个 ELF 完成，后台 helper 提供网页、扫描、备份和 Telegram 服务。
 
-> 当前版本 **1.1.0**，应用 Title ID 为 **PPSA99188**。项目最初基于 [Captures for PS5](https://github.com/The7mirrors/ps5-captures) 的原生应用外壳重写；1.1.0 已用自带的纯网页磁贴安装流程取代原生界面。
+> 当前版本 **1.2.0**，应用 Title ID 为 **PSVL00001**。项目最初基于 [Captures for PS5](https://github.com/The7mirrors/ps5-captures) 的原生应用外壳重写；1.1.0 起用自带的纯网页磁贴安装流程取代原生界面，1.2.0 改为由 Payload Manager 在开机时自动拉起 helper。
 
 ![媒体库](docs/screenshots/media.png)
 
@@ -37,11 +37,12 @@
 
 ## 功能
 
-- **PS5 原生截图格式支持**：识别 `13.x` 固件的 `.jxr`（JPEG XR）截图与 `.jxr.jxr` 缩略图，在网页里自动转成可显示的 JPEG 预览；下载和 WebDAV 备份保留原始 `.jxr` 文件，Telegram 发送时转成 JPEG。
-- **按游戏管理截图与视频**：按游戏聚合，显示游戏图标、名称、截图/视频数量与占用空间；支持游戏筛选、类型筛选、文件名搜索和日期分组。
+- **PS5 原生截图格式支持**：识别 `13.x` 固件的 `.jxr`（JPEG XR）截图与 `.jxr.jxr` 缩略图，在网页里自动转成可显示的 JPEG 预览；下载保留原始 `.jxr` 文件，**WebDAV 备份和 Telegram 发送会把 JXR 转成最大 3840 像素宽的 JPEG**。
+- **按游戏管理截图与视频**：按游戏聚合，卡片优先显示游戏名、游戏图标、截图/视频数量与占用空间；支持游戏筛选、类型筛选、文件名搜索和日期分组。
+- **游戏名列表**：内置 23,589 条 PS5 游戏标题（来自 MIT 许可的 [andshrew/PlayStation-Titles](https://github.com/andshrew/PlayStation-Titles)），按顺序结合 `/data/ps5vault/games.tsv` 手动覆盖、主机 `appmeta` 元数据解析名称，不再只显示 `PPSAxxxxx` 代号。
 - **多选与批量操作**：多选、全选当前列表；批量备份到 WebDAV、发送到 Telegram、删除。删除前会确认，确认后同时删除采集文件与其缩略图。
 - **查看与播放**：图片大图预览、左右切换；视频在浏览器内播放；支持直接下载原文件。
-- **WebDAV 增量备份**：一键备份全部截图/视频，或只备份选中的文件。写入前先查询远端目录，同名且大小一致的文件会跳过，因此重复执行不会重复上传。WebDAV 地址和远端目录支持中文、空格等字符。
+- **WebDAV 增量备份**：一键备份全部截图/视频，或只备份选中的文件。写入前先查询远端目录，同名且大小一致的文件会跳过，因此重复执行不会重复上传。截图/视频直接按**游戏名文件夹**平铺保存，不创建 `captures/`、日期或十六进制子目录。WebDAV 地址和远端目录支持中文、空格等字符。
 - **存档备份**：扫描主机上的 PS5 / PS4 存档目录，可多选或一键备份全部存档到 WebDAV。
 - **Telegram 机器人**：为选中的图片/视频选择合适的 Bot API 发送方式，附带“游戏名 · 文件名”说明文字。
 - **浏览器管理器**：适配桌面、手机和 PS5 自带浏览器，显示备份/发送进度、结果与日志；支持可选的登录密码保护。
@@ -55,30 +56,33 @@
 
 - 已破解的 PS5，当前环境能运行自制 payload（Payload Manager / etaHEN / elfldr 等）。
 - PS5 与操作网页的手机、电脑处于同一局域网。
-- 无需 ShadowMountPlus：网页磁贴直接放在 `/user/app/PPSA99188/sce_sys/`，不走 homebrew 挂载。
+- 如需 PS5 重启后自动恢复，需要安装 PS5 Payload Manager/PLDMGR（提供 `/data/pldmgr` 及其自动加载功能）；没有它时网页磁贴仍可使用，但每次重启后需手动发送一次 helper。
+- 无需 ShadowMountPlus：网页磁贴直接放在 `/user/app/PSVL00001/sce_sys/`，不走 homebrew 挂载。
 
 ### 步骤
 
 1. 从 [Releases](https://github.com/ssfly33/ps5-vault/releases) 下载 **`PS5Vault.elf`**。
 2. 用 Payload Manager、etaHEN 的 payload 注入功能或 ELF 加载器发送该文件。
 3. 首次运行会：
-   - 把 `param.json` 和 `icon0.png` 写入 `/user/app/PPSA99188/sce_sys/`；
+   - 把 `param.json` 和 `icon0.png` 写入 `/user/app/PSVL00001/sce_sys/`；
+   - 把内嵌的 `PS5Vault-helper.elf` 写到 `/data/ps5vault/PS5Vault-helper.elf`；若检测到 `/data/pldmgr`，还会把它写入 `/data/pldmgr/payloads/local/ps5vault-helper/` 并把 `local/ps5vault-helper` 加入 `/data/pldmgr/autoload.txt`；
+   - 清理 1.0/1.1 遗留的 `PPSA99188` 目录（`/user/app/PPSA99188`、`/user/appmeta/PPSA99188`、`/data/homebrew/PPSA99188`），避免重启后被旧版原生应用重新拉起；
    - 调用系统的应用安装服务注册磁贴；在 `13.x` 上会回退为注册 `/user/app` 中待安装的标题；
    - 启动后台 helper，监听网页端口 `8090`。系统通知会提示安装结果。
 4. 回到 PS5 主界面，在**媒体**页面找到 **PS5 Vault**（中文系统可能显示为“游戏档案”）磁贴。打开磁贴后，PS5 自带浏览器会打开 `http://127.0.0.1:8090/`。
 5. 手机或电脑访问 `http://<PS5 IP>:8090/`，进入同一个管理器。
-6. 网页磁贴只是浏览器快捷方式，不能自己启动后台服务。**PS5 重启或关机后，helper 会停止**；下一次使用前需要重新发送一次 `PS5Vault.elf`（或配置你的加载器在开机时自动加载它），否则磁贴打开的网页会连接失败。
+6. 网页磁贴只是浏览器快捷方式，不能自己启动后台服务。安装成功后，PLDMGR 的 `autoload.txt` 会在开机时加载 helper；确认 PLDMGR 的自动加载开关已打开，并重启一次 PS5 验证磁贴可以直接打开。若未安装 PLDMGR，重启后需手动发送一次 `PS5Vault-helper.elf`。
 
-`PS5Vault-helper.elf` 是只启动 helper、不安装磁贴的版本，便于排错或由 autoload 配置开机加载。
+`PS5Vault-helper.elf` 是只启动 helper、不安装磁贴的版本；安装器会自动把它放到 `/data/ps5vault/PS5Vault-helper.elf` 与 PLDMGR 本地载荷目录，也可手动由 elfldr 加载。
 
-**从 1.0.0 升级：** 1.0.0 的原生应用安装在 `/data/homebrew/PPSA99188` 并使用桌面游戏磁贴。1.1.0 会把自己的网页磁贴写入 `/user/app/PPSA99188`，同时清理该目录里旧版留下的 `eboot.bin`、`sce_module/libc.prx` 和 `pic*.dds`。如果系统里仍显示 1.0.0 的旧磁贴（打开后还是二维码页面），请先删除旧的 `/data/homebrew/PPSA99188` 目录，再重启 PS5 并重新发送 1.1.0 的 `PS5Vault.elf`。
+**从 1.0.0 / 1.1.x 升级：** 1.2.0 改用新的 Title ID `PSVL00001`，会删除旧 `PPSA99188` 的 `/user/app`、`/user/appmeta` 和 `/data/homebrew` 目录，以清掉会导致重启后重新启动旧程序的原生磁贴记录。安装后请**重启一次 PS5**，让新的触发器和 helper 自动加载配置生效；如果媒体页仍短暂显示同名旧磁贴，重启后应消失。
 
 ## 使用说明
 
 ### 1. 媒体库
 
-- 左侧/顶部的游戏卡片用于筛选游戏；筛选条可切换“全部 / 截图 / 视频”；搜索框按游戏名或文件名过滤。
-- PS5 的 HDR 截图（`.jxr`）会自动转换成 JPEG 缩略图和最大 2560 像素宽的预览图；预览图按原始色调映射到 SDR，颜色可能与主机 HDR 显示略有差异。备份和下载得到的仍是原始 `.jxr` 文件。
+- 左侧/顶部的游戏卡片用于筛选游戏；筛选条可切换“全部 / 截图 / 视频”；搜索框按游戏名或文件名过滤。卡片标题显示游戏名（而非 `PPSAxxxxx`），游戏名可按下方“游戏名覆盖”规则调整。
+- PS5 的 HDR 截图（`.jxr`）会自动转换成 JPEG 缩略图和最大 2560 像素宽的预览图；预览图按原始色调映射到 SDR，颜色可能与主机 HDR 显示略有差异。下载得到原始 `.jxr` 文件；WebDAV 备份时 `.jxr` 会先转成最大 3840 像素宽的 `.jpg`（目标目录中使用 `.jpg` 文件名）。
 - 点击项目打开预览：图片支持左右切换，视频使用浏览器自带播放器；预览右上角可下载原文件或把当前文件加入备份。
 - 点击 **多选** 进入选择模式，底部操作栏提供：
   - **全选当前列表**（受当前游戏、类型和搜索条件限制）；
@@ -106,9 +110,9 @@
 
 ```text
 <网盘根目录>/
-├── captures/
-│   ├── <游戏 Title ID 或 Other>/
-│   │   └── <采集目录下的相对路径>       # 截图与视频（.jxr 原样备份）
+├── <游戏名>/
+│   ├── 20261227_149726.jpg               # 截图（.jxr 已转成 .jpg；其他格式保留）
+│   └── clip.mp4                          # 视频（扁平保存，不再保留采集目录的日期/子目录）
 └── saves/
     └── <用户 ID>/
         └── <savedata_prospero | savedata>/
@@ -116,7 +120,17 @@
                 └── <存档目录内的相对路径>
 ```
 
-**“已存在”如何判断：** 上传每个文件前，程序用 `PROPFIND` 列出远端目标目录，再按文件名比较大小。远端存在同名文件且大小相同（或远端未报告大小）时直接跳过，计入“已存在跳过”；远端大小不同则重新上传覆盖。它不是内容哈希校验：如果远端文件被替换成同样大小的不同内容，仍会被视为已存在。部分 WebDAV 服务实现不返回文件大小，这时可能重复上传。
+`<游戏名>` 来自内置游戏标题库、`appmeta` 或手动覆盖，并会替换 Windows/WebDAV 不允许的字符（`\ / : * ? " < > |` → `_`），去除首尾空格和句点。不同游戏如果名称清洗后相同，会共用同一个文件夹；如果希望改名，见下文“游戏名覆盖”。
+
+**“已存在”如何判断：** 上传每个文件前，程序用 `PROPFIND` 列出远端目标目录，再按文件名比较大小。远端存在同名文件且大小相同（或远端未报告大小）时直接跳过，计入“已存在跳过”；远端大小不同则重新上传覆盖。JXR 转成 JPG 后按转换后的 JPG 大小比较，文件名也使用 `.jpg`。它不是内容哈希校验：如果远端文件被替换成同样大小的不同内容，仍会被视为已存在。部分 WebDAV 服务实现不返回文件大小，这时可能重复上传。
+
+**游戏名覆盖：** 编辑 `/data/ps5vault/games.tsv`（首次使用可自行创建），每行 `<Title ID><TAB><显示名>`，`#` 开头为注释，例如：
+
+```text
+PPSA02530	PRAGMATA（自定义名）
+```
+
+保存后重启 helper 或重启 PS5 生效。`games.tsv` 的优先级高于主机 `appmeta` 和内置标题库；存档页面与截图页面都会使用这个名称。
 
 如果 OpenList 使用自签 HTTPS 证书且无法通过校验，可勾选 **忽略 TLS 证书校验（仅限可信局域网）**；标准受信任证书一般不需要开启。
 
@@ -164,10 +178,14 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| `/user/app/PPSA99188/sce_sys/param.json`、`icon0.png` | 媒体页网页磁贴的声明文件和图标 |
-| `/data/homebrew/PPSA99188` | 仅 1.0.0 旧版使用的原生应用目录；1.1.0 不再写入 |
+| `/user/app/PSVL00001/sce_sys/param.json`、`icon0.png` | 媒体页网页磁贴的声明文件和图标 |
 | `/data/ps5vault/` | PS5 Vault 数据目录（配置、日志、内置 HTTPS CA 等） |
 | `/data/ps5vault/vault.conf` | 设置文件；凭据经过 URL 转义，但不加密 |
+| `/data/ps5vault/games.tsv` | 可选：游戏显示名覆盖表（`Title ID<TAB>名称`） |
+| `/data/ps5vault/PS5Vault-helper.elf` | 安装器释放的 helper 备份，可手动由 ELF 加载器运行 |
+| `/data/pldmgr/payloads/local/ps5vault-helper/` | PLDMGR 本地载荷槽（`PS5Vault-helper.elf` + `meta.json`） |
+| `/data/pldmgr/autoload.txt` | PLDMGR 开机自动加载列表；安装器会追加 `local/ps5vault-helper` |
+| `/data/homebrew/PPSA99188` | 1.0/1.1 遗留原生目录；1.2.0 安装时自动删除 |
 | `/data/ps5vault/logs/` | 安装器/helper 日志及页面设置中可查看的任务日志 |
 | `/user/av_contents/photo`、`/user/av_contents/video` | 截图与视频来源；程序只读取，删除操作除外 |
 | `/user/av_contents/thumbnails` | 主机缩略图，包括 `13.x` 的 `.jxr.jxr`；删除采集项目时一并清理 |
@@ -176,7 +194,7 @@
 
 ## 已知限制
 
-- **需要 helper 运行**：网页磁贴本身不包含后台服务。PS5 重启后需再次运行 `PS5Vault.elf` / `PS5Vault-helper.elf`，或把 helper 加入你的开机自动加载配置。
+- **需要 helper 运行**：网页磁贴本身不包含后台服务。安装器检测到 PLDMGR 时会自动配置 `local/ps5vault-helper` 开机加载；若没有 PLDMGR 或自动加载未启用，PS5 重启后需再次手动运行 `PS5Vault-helper.elf`。
 - **JXR 预览是转码而非原生显示**：PS5 浏览器不支持 JPEG XR，本程序将 `.jxr` 按 HDR PQ → Rec.709 → SDR 的管线映射后输出 JPEG（预览最大 2560 像素宽、缩略图 640 像素宽），极端高亮和色彩可能与主机 HDR 输出略有差异。原文件不受影响。
 - **首次预览较慢**：每张 JXR 缩略图首次打开时需要主机现场解码，12 张截图在 13.60 上首次加载约需二十多秒；之后在 helper 本次运行期间会命中内存缓存（同一张图约 5–15 毫秒）。helper 重启后缓存清空。
 - **不转码视频**：上传/发送的是原始文件。PS5 录制的 MP4 可正常备份和播放；`.webm` 可能无法被部分手机浏览器或 Telegram 客户端直接播放，Telegram 会将其作为文件发送。原版 Captures 的 WebM→MP4 转码功能已被移除。
@@ -185,7 +203,7 @@
 - **WebDAV 去重只看名称与大小**：不做哈希或时间戳校验，见上文说明。
 - **Telegram 受 Bot API 限制**：超过当前 Bot API 上传上限的文件无法发送；JXR 会先转码，失败时不会回退发送原文件。
 - **端口与服务**：网页管理器监听 `8090`（局域网），控制端口 `9095` 只监听本机回环地址。
-- **升级 helper**：后台 helper 启动后不会自行退出。安装新版本前请先重启 PS5（或停止旧的 helper 进程），否则旧的 helper 会继续占用 `8090/9094`，新的 helper 会直接退出，页面仍然由旧代码提供。也可以由 ELF 加载器选择“启动新进程”并重启主机后再试。
+- **升级 helper**：后台 helper 启动后不会自行退出。安装新版本前请先重启 PS5（或停止旧的 helper 进程），否则旧的 helper 会继续占用 `8090`，新的 helper 会直接退出，页面仍然由旧代码提供。1.2.0 安装完成后重启一次 PS5，PLDMGR 会从 `/data/pldmgr/payloads/local/ps5vault-helper/` 启动新版本。
 - **自动验证范围**：项目在 GitHub Actions 中验证 PS5 ELF 编译和主机侧 API 端到端测试；核心的网页磁贴注册、真实 4K HDR JXR 截图显示已在 13.60 实机验证。你仍需要确认自己的破解环境能够运行自制 payload，并允许 helper 访问 `/data` 与采集目录。
 
 ## 从源码构建
@@ -215,7 +233,7 @@ make -j"$(nproc)"
 # 产物：
 #   build/ps5/PS5Vault.elf           （安装器 + helper，内置网页磁贴文件）
 #   build/ps5/PS5Vault-helper.elf    （单独 helper）
-#   build/app/PPSA99188/sce_sys/     （param.json + icon0.png）
+#   build/app/PSVL00001/sce_sys/     （param.json + icon0.png）
 ```
 
 ### 3. 主机侧测试
@@ -236,12 +254,13 @@ for src in image/sys/adapthuff.c image/sys/image.c image/sys/strcodec.c image/sy
   jxrgluelib/JXRGluePFC.c jxrgluelib/JXRMeta.c; do
   clang-18 -std=c11 $JXR_FLAGS -c "$JXR/$src" -o "build/jxr/$(basename "${src%.c}").o"
 done
+clang-18 -c coreorbis/orbis-shims/titledb.S -o build/titledb.o
 clang++-18 -std=c++17 -O1 -g -pthread -DVAULT_HOST_TEST \
-  -DGENPLUS_PS5_VERSION='"1.1.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
+  -DGENPLUS_PS5_VERSION='"1.2.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
   -Icoreorbis/include-orbis -Icoreorbis/orbis-shims -Itests \
   -I$JXR -I$JXR/common/include -I$JXR/image/sys -I$JXR/jxrgluelib \
   coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp \
-  tests/vault_host_shim.cpp tests/host_server.cpp build/jxr/*.o \
+  tests/vault_host_shim.cpp tests/host_server.cpp build/titledb.o build/jxr/*.o \
   -lcurl -ljpeg -lm -o build/vault_host_server
 python3 tests/host_e2e_test.py
 ```
@@ -256,8 +275,10 @@ python3 tests/host_e2e_test.py
 | `coreorbis/orbis-shims/JxrDecode.*` | jxrlib 封装、HDR→SDR 色调映射、JPEG 输出 |
 | `coreorbis/orbis-shims/vault_page.inc` | 内置网页管理器（单文件 HTML/CSS/JS） |
 | `deps/jxrlib/` | vendored jxrlib（New BSD，微软 JPEG XR 参考实现） |
+| `deps/titledb/` | PS5 游戏标题库快照（MIT，来源 andshrew/PlayStation-Titles） |
+| `coreorbis/orbis-shims/titledb.S` / `helper_data.S` | 嵌入游戏标题库与 helper-only ELF 的汇编数据 |
 | `coreorbis/orbis-shims/ProsperoHelper.cpp` / `ProsperoJailbreak.*` | helper 服务与沙箱逃逸/端口通信 |
-| `installer/installer_main.cpp`、`ProsperoInstall.*`、`install_data.cpp` | ELF 入口：写入并注册网页磁贴，然后运行 helper |
+| `installer/installer_main.cpp`、`ProsperoInstall.*`、`install_data.cpp` | ELF 入口：写入并注册网页磁贴、部署 PLDMGR 自启 helper、清理旧目录，然后运行 helper |
 | `app/sce_sys/param.json`、`icon0.png` | 网页磁贴声明与图标 |
 | `tests/` | 主机侧 API 端到端测试、shim 与 JXR 测试夹具 |
 | `docs/` | 图标、横幅与界面截图 |
@@ -265,8 +286,8 @@ python3 tests/host_e2e_test.py
 
 ## 排查
 
-- **媒体页没有 PS5 Vault 磁贴**：查看 `/data/ps5vault/logs/installer.log` 中是否有 `tile registration failed` 或 `AppInstallAll ->` 的错误码；确认 `/user/app/PPSA99188/sce_sys/param.json` 和 `icon0.png` 存在。尝试重启 PS5 后重新发送 `PS5Vault.elf`。如果之前装过 1.0.0，检查并移除旧的 `/data/homebrew/PPSA99188`。
-- **磁贴打开后无法连接 / 网页打不开**：网页磁贴只负责打开浏览器，后台 helper 必须正在运行。重新发送 `PS5Vault.elf` 或 `PS5Vault-helper.elf`，确认 PS5 上没有其他程序占用 `8090` 端口，并确认手机/电脑与 PS5 在同一局域网。查看 `/data/ps5vault/logs/helper.log` 与 `installer.log`。
+- **媒体页没有 PS5 Vault 磁贴**：查看 `/data/ps5vault/logs/installer.log` 中是否有 `tile registration failed` 或 `AppInstallAll ->` 的错误码；确认 `/user/app/PSVL00001/sce_sys/param.json` 和 `icon0.png` 存在。尝试重启 PS5 后重新发送 `PS5Vault.elf`。
+- **重启后磁贴能打开但网页全是旧数据/打不开**：网页磁贴只负责打开浏览器，后台 helper 必须正在运行。确认 `/data/pldmgr/autoload.txt` 包含 `local/ps5vault-helper`，并检查 `/data/pldmgr/payloads/local/ps5vault-helper/` 下 ELF 与 `meta.json` 存在；PLDMGR 的自动加载功能必须启用。也可以查看 `/data/ps5vault/logs/installer.log` 中 `helper autostart ready` 或 `helper setup failed`。没有 PLDMGR 时，重启后需手动发送 `PS5Vault-helper.elf`。
 - **一张截图都看不到**：13.x 的截图位于 `/user/av_contents/photo/NPXS40087/<游戏 Title ID>/` 并且扩展名是 `.jxr`（缩略图是 `.jxr.jxr`），本版本已识别。仍看不到时查看 helper 日志中是否有扫描权限错误，并核对路径下确有 `.jxr` 文件。
 - **JXR 预览显示失败**：接口会返回 HTTP 500，并在 helper 日志写入 `[vault] JXR preview failed for <path>: <reason>`；把日志内容与截图样本一并反馈。原件仍可下载和备份。
 - **WebDAV 测试失败**：检查 URL 是否包含 `/dav`、中文路径是否能在 OpenList 后台访问、账号是否具有 WebDAV 写入权限、OpenList 服务是否可从 PS5 访问。自签 HTTPS 证书可尝试“忽略 TLS 证书校验”。
@@ -278,9 +299,10 @@ python3 tests/host_e2e_test.py
 本项目基于 **[Captures for PS5](https://github.com/The7mirrors/ps5-captures)**，沿用了它的部分平台代码与构建思路；Captures 又基于 **[genplusgxPS5](https://github.com/MisterTemaki/genplusgxPS5)**、**[PS5SX2](https://github.com/Swordpdf/PS5SX2)** 与 **[ps5-native-app-boilerplate](https://github.com/blackbearreloaded)**。感谢 **[ps5-payload-dev SDK](https://github.com/ps5-payload-dev/sdk)** 与 **[pacbrew-repo](https://github.com/ps5-payload-dev/pacbrew-repo)** 提供的工具链及依赖库。纯网页磁贴的安装流程参考了 Payload Manager 与 PS5Upload 项目的做法。
 
 - JPEG XR 解码使用 `deps/jxrlib`（微软 JPEG XR 参考实现，New BSD 许可，见 `deps/jxrlib/LICENSE.md`）。HDR 色调映射管线参考了 ps5upload 项目的开源实现。
+- 游戏标题名称数据来自 [andshrew/PlayStation-Titles](https://github.com/andshrew/PlayStation-Titles)（MIT 许可），快照随仓库放在 `deps/titledb/`，保留原始 `LICENSE`。
 - 整体项目以 **GNU General Public License v3.0 or later** 发布，详见 [LICENSE](LICENSE)；vendored 第三方组件与继承代码遵循其各自许可。
 - 本项目不隶属于 Sony Interactive Entertainment，也未获其认可。“PlayStation”和“PS5”是 Sony Interactive Entertainment Inc. 的商标。使用风险自负。
 
 ---
 
-<p align="center"><sub>PS5 Vault 1.1.0 · 本地运行，数据只发往你主动配置的 WebDAV 或 Telegram。</sub></p>
+<p align="center"><sub>PS5 Vault 1.2.0 · 本地运行，数据只发往你主动配置的 WebDAV 或 Telegram。</sub></p>

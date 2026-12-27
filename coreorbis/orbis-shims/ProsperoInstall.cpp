@@ -1,7 +1,7 @@
 // PS5 Vault: installs the Media-page web tile from files built into the payload (ProsperoInstall.h).
 //
 // The tile is the same kind as the console's Web File Manager shortcut: sce_sys/param.json (category 65536 and a
-// deeplink to the local web manager) plus icon0.png under /user/app/PPSA99188/. There is no eboot.bin and no native
+// deeplink to the local web manager) plus icon0.png under /user/app/<TITLE_ID>/. There is no eboot.bin and no native
 // runtime. Each file is written to <name>.part, flushed and renamed over the old one. After the files are in place
 // the title is registered through the console's app installer service.
 //
@@ -16,14 +16,17 @@
 
 #include "OrbisPaths.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #ifndef VAULT_HOST_TEST
@@ -34,6 +37,13 @@
 __attribute__((weak)) const EmbeddedAppFile* EmbeddedAppFiles()
 {
 	return nullptr;
+}
+
+// Embedded by helper_data.S in the installer build. Both are null in the helper-only ELF, which does not install.
+extern "C"
+{
+	extern const unsigned char vault_helper_elf_begin[] __attribute__((weak));
+	extern const unsigned char vault_helper_elf_end[] __attribute__((weak));
 }
 
 namespace
@@ -110,6 +120,240 @@ int RemoveLegacyFiles(const std::string& dir)
 		}
 	}
 	rmdir((dir + "/sce_module").c_str());
+	return removed;
+}
+
+std::string Tidy(const std::string& s)
+{
+	size_t a = 0, b = s.size();
+	while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+		a++;
+	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
+		b--;
+	return s.substr(a, b - a);
+}
+
+bool WriteIfChanged(const std::string& path, const unsigned char* data, size_t size, bool& wrote)
+{
+	wrote = false;
+	if (SameContent(path, data, size))
+		return true;
+	const size_t slash = path.rfind('/');
+	if (slash != std::string::npos && !OrbisMkdirs(path.substr(0, slash)))
+	{
+		OrbisLog("[install] can't create the folder of %s", path.c_str());
+		return false;
+	}
+	if (!WriteAtomically(path, data, size))
+		return false;
+	OrbisLog("[install] wrote %s (%zu bytes)", path.c_str(), size);
+	wrote = true;
+	return true;
+}
+
+bool ReadSmallFile(const std::string& path, std::string& out, bool& missing)
+{
+	out.clear();
+	missing = false;
+	FILE* f = fopen(path.c_str(), "rb");
+	if (!f)
+	{
+		if (errno == ENOENT)
+		{
+			missing = true;
+			return true;
+		}
+		return false;
+	}
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && out.size() < (1u << 20))
+		out.append(buf, n);
+	const bool ok = !ferror(f);
+	fclose(f);
+	return ok;
+}
+
+bool HasAutoloadEntry(const std::string& text, const std::string& entry)
+{
+	size_t pos = 0;
+	while (pos <= text.size())
+	{
+		const size_t nl = text.find('\n', pos);
+		if (Tidy(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos)) == entry)
+			return true;
+		if (nl == std::string::npos)
+			break;
+		pos = nl + 1;
+	}
+	return false;
+}
+
+// Adds "local/ps5vault-helper" to PLDMGR's boot sequence once. PLDMGR parses the file as UTF-8 text of at most
+// 4095 bytes; keep existing entries and append ours at the end.
+bool AddAutoloadEntry(std::string& err, bool& added)
+{
+	added = false;
+	const std::string entry = "local/ps5vault-helper";
+	const std::string path = "/data/pldmgr/autoload.txt";
+	std::string text;
+	bool missing = false;
+	if (!ReadSmallFile(path, text, missing))
+	{
+		err = "无法读取 " + path;
+		return false;
+	}
+	if (HasAutoloadEntry(text, entry))
+		return true;
+	if (!text.empty() && text.back() != '\n')
+		text += '\n';
+	text += entry;
+	text += '\n';
+	if (text.size() > 4095)
+	{
+		err = "PLDMGR autoload.txt 超过 4095 字节上限";
+		return false;
+	}
+	if (!WriteAtomically(path, reinterpret_cast<const unsigned char*>(text.data()), text.size()))
+	{
+		err = "无法写入 " + path;
+		return false;
+	}
+	OrbisLog("[install] added %s to %s", entry.c_str(), path.c_str());
+	added = true;
+	return true;
+}
+
+std::string MetaTimestamp()
+{
+	const time_t now = time(nullptr);
+	struct tm tmv = {};
+	localtime_r(&now, &tmv);
+	char buf[32];
+	if (strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", &tmv) == 0)
+		return "1970-01-01T00:00:00+0000";
+	return buf;
+}
+
+// Writes the helper-only ELF where PLDMGR can launch it at boot. The helper is embedded in this installer by
+// helper_data.S. If PLDMGR is not installed the standalone copy is still updated; it can be launched manually.
+bool InstallHelperAndAutostart(std::string& err, bool& changed)
+{
+	changed = false;
+	const uintptr_t begin = reinterpret_cast<uintptr_t>(vault_helper_elf_begin);
+	const uintptr_t end = reinterpret_cast<uintptr_t>(vault_helper_elf_end);
+	if (!begin || !end || end <= begin)
+	{
+		OrbisLog("[install] helper ELF is not embedded in this build; autostart setup skipped");
+		return true;
+	}
+	const unsigned char* helper = reinterpret_cast<const unsigned char*>(begin);
+	const size_t helper_size = size_t(end - begin);
+	bool wrote = false;
+	const std::string backup = OrbisRoot() + "/PS5Vault-helper.elf";
+	if (!WriteIfChanged(backup, helper, helper_size, wrote))
+	{
+		err = "无法写入 " + backup;
+		return false;
+	}
+	changed = changed || wrote;
+	if (!OrbisIsDir("/data/pldmgr"))
+	{
+		OrbisLog("[install] PLDMGR not found at /data/pldmgr; helper saved for manual launch at %s", backup.c_str());
+		return true;
+	}
+
+	const std::string slot = "/data/pldmgr/payloads/local/ps5vault-helper";
+	if (!OrbisMkdirs(slot))
+	{
+		err = "无法创建 " + slot;
+		return false;
+	}
+	bool slot_wrote = false;
+	const std::string slot_file = slot + "/PS5Vault-helper.elf";
+	if (!WriteIfChanged(slot_file, helper, helper_size, slot_wrote))
+	{
+		err = "无法写入 " + slot_file;
+		return false;
+	}
+	changed = changed || slot_wrote;
+	const std::string meta_path = slot + "/meta.json";
+	std::string old_meta;
+	bool missing = false;
+	if (!ReadSmallFile(meta_path, old_meta, missing))
+		missing = true;
+	if (slot_wrote || missing)
+	{
+		const std::string meta = "{\n  \"schema\": 2,\n  \"kind\": \"local\",\n  \"filename\": \"PS5Vault-helper.elf\",\n"
+			"  \"installed_at\": \"" + MetaTimestamp() + "\",\n  \"origin\": \"web_upload\",\n"
+			"  \"origin_detail\": \"Installed by PS5 Vault\"\n}\n";
+		bool meta_wrote = false;
+		if (!WriteIfChanged(meta_path, reinterpret_cast<const unsigned char*>(meta.data()), meta.size(), meta_wrote))
+		{
+			err = "无法写入 " + meta_path;
+			return false;
+		}
+		changed = changed || meta_wrote;
+	}
+	bool autoload_added = false;
+	if (!AddAutoloadEntry(err, autoload_added))
+		return false;
+	changed = changed || autoload_added;
+	OrbisLog("[install] helper autostart ready: %s", slot_file.c_str());
+	return true;
+}
+
+// Removes the complete old native title, including the appmeta entry that kept the TV icon alive after the web
+// shortcut had replaced /user/app. Only the names that this project used before the web-shortcut title id.
+int RemoveTree(const std::string& path, int depth)
+{
+	if (depth > 16)
+		return 0;
+	struct stat st = {};
+	if (lstat(path.c_str(), &st) != 0)
+		return 0;
+	if (S_ISDIR(st.st_mode))
+	{
+		DIR* d = opendir(path.c_str());
+		if (!d)
+		{
+			OrbisLog("[install] can't open legacy folder %s: %s", path.c_str(), strerror(errno));
+			return 0;
+		}
+		int removed = 0;
+		while (struct dirent* e = readdir(d))
+		{
+			if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+				continue;
+			removed += RemoveTree(path + "/" + e->d_name, depth + 1);
+		}
+		closedir(d);
+		if (rmdir(path.c_str()) == 0)
+		{
+			OrbisLog("[install] removed legacy folder %s", path.c_str());
+			removed++;
+		}
+		else if (errno != ENOENT)
+			OrbisLog("[install] can't remove legacy folder %s: %s", path.c_str(), strerror(errno));
+		return removed;
+	}
+	if (unlink(path.c_str()) == 0)
+	{
+		OrbisLog("[install] removed legacy file %s", path.c_str());
+		return 1;
+	}
+	return 0;
+}
+
+int RemoveLegacyTitles()
+{
+	int removed = 0;
+	for (const char* old_tid : {"PPSA99188"})
+	{
+		removed += RemoveTree(AppBaseDir() + "/" + old_tid, 0);
+		removed += RemoveTree("/user/appmeta/" + std::string(old_tid), 0);
+		removed += RemoveTree("/data/homebrew/" + std::string(old_tid), 0);
+	}
 	return removed;
 }
 
@@ -213,14 +457,21 @@ InstallResult InstallApp()
 		OrbisLog("[install] wrote %s (%zu bytes)", path.c_str(), size);
 		written++;
 	}
-	const int removed = RemoveLegacyFiles(dir);
+	const int removed_files = RemoveLegacyFiles(dir);
 	std::string err;
+	bool helper_changed = false;
+	if (!InstallHelperAndAutostart(err, helper_changed))
+	{
+		OrbisLog("[install] helper setup failed: %s", err.c_str());
+		return InstallResult::Failed;
+	}
+	const int removed_legacy = RemoveLegacyTitles();
 	if (!RegisterTitle(GENPLUS_TITLE_ID, err))
 	{
 		OrbisLog("[install] tile registration failed: %s", err.c_str());
 		return InstallResult::Failed;
 	}
-	if (written == 0 && removed == 0)
+	if (written == 0 && removed_files == 0 && removed_legacy == 0 && !helper_changed)
 	{
 		OrbisLog("[install] %s is up to date", dir.c_str());
 		return InstallResult::UpToDate;

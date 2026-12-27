@@ -408,7 +408,7 @@ def run(root):
     id_a = "photo/_PS5Vault/PPSA10001/alpha one.jpg"
     id_b = "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png"
     id_c = "photo/_PS5Vault/PPSA10002/neon.jpg"
-    id_d = "photo/PPSA10003/system.jpg"
+    id_d = "photo/PPSA02530/system.jpg"
     id_e = "video/_PS5Vault/PPSA10001/clip one.mp4"
     id_f = "video/_PS5Vault/PPSA10002/deep/level/clip2.mp4"
     id_g = "photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr"
@@ -416,7 +416,7 @@ def run(root):
     write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", data_a)
     write(av / "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png", data_b)
     write(av / "photo/_PS5Vault/PPSA10002/neon.jpg", data_c)
-    write(av / "photo/NPXS40087/PPSA10003/system.jpg", data_d)
+    write(av / "photo/NPXS40087/PPSA02530/system.jpg", data_d)
     write(av / "video/_PS5Vault/PPSA10001/clip one.mp4", data_e)
     write(av / "video/_PS5Vault/PPSA10002/deep/level/clip2.mp4", data_f)
     write(av / "photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr", jxr_data)
@@ -428,8 +428,9 @@ def run(root):
     write(appmeta / "PPSA10001/param.json", b'{"titleId":"PPSA10001","titleName":"Starlight Odyssey"}')
     write(appmeta / "PPSA10001/icon0.png", b"\x89PNG\r\n\x1a\nicon-star")
     write(appmeta / "PPSA10002/param.json", b'{"titleId":"PPSA10002","titleName":"Neon Drift"}')
-    write(appmeta / "PPSA10003/param.json", b'{"titleId":"PPSA10003","titleName":"Skyward Tactics"}')
     write(appmeta / "CUSA20001/param.json", b'{"titleId":"CUSA20001","titleName":"Pixel Racer"}')
+    # Manual title override for one game; also exercises SafeFolderName on a remote folder name.
+    (confdir / "games.tsv").write_text("# TID<TAB>name overrides\nPPSA10002\tNeon: Drift?\n", encoding="utf-8")
 
     save_p1 = home / "10000001/savedata_prospero/PPSA10001"
     save_p2 = home / "10000001/savedata_prospero/PPSA10002"
@@ -512,7 +513,7 @@ def run(root):
 
     # ---- captures API + static files ---------------------------------------------------------------------
     status = api("/api/status")
-    eq(status["version"], "1.1.0", "version")
+    eq(status["version"], "1.2.0", "version")
     eq(status["photos"], 6, "photo count")
     eq(status["videos"], 2, "video count")
     eq(status["saves"], 3, "save count")
@@ -536,14 +537,14 @@ def run(root):
     eq(items[id_a]["s"], len(data_a), "size A")
     eq(items[id_f]["g"], "PPSA10002", "game id for nested video")
     games = {g["id"]: g for g in caps["games"]}
-    eq(set(games), {"PPSA10001", "PPSA10002", "PPSA10003"}, "game ids")
+    eq(set(games), {"PPSA10001", "PPSA10002", "PPSA02530"}, "game ids")
     eq(games["PPSA10001"]["name"], "Starlight Odyssey", "game title")
     eq((games["PPSA10001"]["p"], games["PPSA10001"]["v"], games["PPSA10001"]["n"]), (3, 1, 4), "game counts")
     eq(games["PPSA10001"]["icon"], True, "icon flag")
     eq(games["PPSA10002"]["icon"], False, "icon flag B")
-    eq(games["PPSA10002"]["name"], "Neon Drift", "game title 2")
-    eq(games["PPSA10003"]["name"], "Skyward Tactics", "legacy NPXS40087 capture game title")
-    eq((games["PPSA10003"]["p"], games["PPSA10003"]["v"], games["PPSA10003"]["n"]), (1, 0, 1),
+    eq(games["PPSA10002"]["name"], "Neon: Drift?", "games.tsv title override beats appmeta")
+    eq(games["PPSA02530"]["name"], "PRAGMATA", "title name from the embedded PS5 title database")
+    eq((games["PPSA02530"]["p"], games["PPSA02530"]["v"], games["PPSA02530"]["n"]), (1, 0, 1),
        "legacy NPXS40087 capture counts")
     eq((games["PPSA10002"]["p"], games["PPSA10002"]["v"], games["PPSA10002"]["n"]), (2, 1, 3), "game counts 2")
 
@@ -651,11 +652,12 @@ def run(root):
     j = wait_job("backup-captures")
     eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 2, 2, 0, 0), f"job 1: {j}")
     eq(j["bytes"], len(data_a) + len(data_e), "job 1 bytes")
-    ra, re_ = BASE_REMOTE + "/captures/PPSA10001/alpha one.jpg", BASE_REMOTE + "/captures/PPSA10001/clip one.mp4"
+    ra = BASE_REMOTE + "/Starlight Odyssey/alpha one.jpg"
+    re_ = BASE_REMOTE + "/Starlight Odyssey/clip one.mp4"
     with WD_LOCK:
         eq(WD_FILES.get(ra), data_a, "remote A")
         eq(WD_FILES.get(re_), data_e, "remote E")
-        check(BASE_REMOTE + "/captures/PPSA10001" in WD_DIRS, "remote game dir created")
+        check(BASE_REMOTE + "/Starlight Odyssey" in WD_DIRS, "remote game-name dir created")
         puts = sum(1 for m, _, _ in WD_LOG if m == "PUT")
         eq(puts, 2, "PUT count after first job")
     check(any("上传完成" in line for line in j["logs"]), "job logs should report uploads")
@@ -691,16 +693,28 @@ def run(root):
     expected_remote = {
         ra: modified_bigger,
         re_: data_e,
-        BASE_REMOTE + "/captures/PPSA10001/sub dir/中文 图.png": data_b,
-        BASE_REMOTE + "/captures/PPSA10002/neon.jpg": data_c,
-        BASE_REMOTE + "/captures/PPSA10002/deep/level/clip2.mp4": data_f,
-        BASE_REMOTE + "/captures/PPSA10003/system.jpg": data_d,
-        BASE_REMOTE + "/captures/PPSA10001/sub dir/中文 截图.jxr": jxr_data,
-        BASE_REMOTE + "/captures/PPSA10002/hdr only.jxr": jxr_data,
+        BASE_REMOTE + "/Starlight Odyssey/中文 图.png": data_b,
+        BASE_REMOTE + "/Neon_ Drift_/neon.jpg": data_c,
+        BASE_REMOTE + "/Neon_ Drift_/clip2.mp4": data_f,
+        BASE_REMOTE + "/PRAGMATA/system.jpg": data_d,
+        BASE_REMOTE + "/Starlight Odyssey/中文 截图.jpg": None,
+        BASE_REMOTE + "/Neon_ Drift_/hdr only.jpg": None,
     }
     with WD_LOCK:
+        jxr_g = WD_FILES.get(BASE_REMOTE + "/Starlight Odyssey/中文 截图.jpg")
+        jxr_h = WD_FILES.get(BASE_REMOTE + "/Neon_ Drift_/hdr only.jpg")
         for path, want in expected_remote.items():
-            eq(WD_FILES.get(path), want, f"remote file {path}")
+            if want is None:
+                got = WD_FILES.get(path)
+                check(got is not None and got.startswith(b"\xff\xd8") and got.endswith(b"\xff\xd9") and got != jxr_data,
+                      f"remote JXR converted to a JPEG at {path}")
+                want = got
+            else:
+                eq(WD_FILES.get(path), want, f"remote file {path}")
+        eq(j["bytes"], len(data_b) + len(data_c) + len(data_d) + len(data_f) + len(jxr_g) + len(jxr_h),
+           "backup-all bytes after JXR conversion")
+        check(BASE_REMOTE + "/captures" not in WD_DIRS, "no captures/ wrapper folder")
+        check(BASE_REMOTE + "/Starlight Odyssey/sub dir" not in WD_DIRS, "source subfolders are flattened")
         eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 9, "total PUT count")
     r = api("/api/backup/captures", form=[])
     eq(r["ok"], False, "empty capture selection should fail")
@@ -759,7 +773,7 @@ def run(root):
     # ---- delete --------------------------------------------------------------------------------------------
     r = api("/api/delete", form=[("ids", id_d), ("ids", id_b), ("ids", id_g)])
     eq((r["ok"], r["deleted"], r["failed"]), (True, 3, 0), f"delete: {r}")
-    check(not (av / "photo/NPXS40087/PPSA10003/system.jpg").exists(), "D file deleted")
+    check(not (av / "photo/NPXS40087/PPSA02530/system.jpg").exists(), "D file deleted")
     check(not (av / "photo/_PS5Vault/PPSA10001/sub dir/中文 图.png").exists(), "B file deleted")
     check(not (av / "photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr").exists(), "G JXR file deleted")
     check(not (av / "thumbnails/photo/_PS5Vault/PPSA10001/sub dir/中文 截图.jxr.jxr").exists(),

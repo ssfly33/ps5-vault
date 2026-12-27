@@ -44,12 +44,13 @@ jobs:
             jxrgluelib/JXRGlue.c jxrgluelib/JXRGlueJxr.c jxrgluelib/JXRGluePFC.c jxrgluelib/JXRMeta.c; do
             clang-18 -std=c11 $JXR_FLAGS -c "$JXR_DIR/$src" -o "build/jxr/$(basename "${src%.c}").o"
           done
+          clang-18 -c coreorbis/orbis-shims/titledb.S -o build/titledb.o
           clang++-18 -std=c++17 -O1 -g -pthread -DVAULT_HOST_TEST \
-            -DGENPLUS_PS5_VERSION='"1.1.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
+            -DGENPLUS_PS5_VERSION='"1.2.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
             -Icoreorbis/include-orbis -Icoreorbis/orbis-shims -Itests \
             -I$JXR_DIR -I$JXR_DIR/common/include -I$JXR_DIR/image/sys -I$JXR_DIR/jxrgluelib \
             coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp \
-            tests/vault_host_shim.cpp tests/host_server.cpp build/jxr/*.o \
+            tests/vault_host_shim.cpp tests/host_server.cpp build/titledb.o build/jxr/*.o \
             -lcurl -ljpeg -lm -o build/vault_host_server
 
       - name: Run API end-to-end tests
@@ -84,15 +85,15 @@ jobs:
         run: |
           set -euo pipefail
           make -j"$(nproc)"
-          ls -lh build/ps5/PS5Vault.elf build/ps5/PS5Vault-helper.elf build/app/PPSA99188/sce_sys/param.json build/app/PPSA99188/sce_sys/icon0.png
+          ls -lh build/ps5/PS5Vault.elf build/ps5/PS5Vault-helper.elf build/app/PSVL00001/sce_sys/param.json build/app/PSVL00001/sce_sys/icon0.png
 
       - name: Upload ELF artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PS5Vault-v1.1.0
+          name: PS5Vault-v1.2.0
           path: |
             build/ps5/PS5Vault.elf
             build/ps5/PS5Vault-helper.elf
-            build/app/PPSA99188/sce_sys/param.json
-            build/app/PPSA99188/sce_sys/icon0.png
+            build/app/PSVL00001/sce_sys/param.json
+            build/app/PSVL00001/sce_sys/icon0.png
           if-no-files-found: error
