@@ -3183,6 +3183,11 @@ void HandleRequest(int fd, const HttpReq& req)
 				return;
 			}
 			const std::string path = FilePath(id);
+			if (!OrbisIsFile(path))
+			{
+				SendJson(fd, 404, ApiError("Not found"));
+				return;
+			}
 			if (Ext(BaseName(id), {".jxr"}) || vault::IsJxrFile(path))
 				SendJxrPreview(fd, req, path, 2560, "private, max-age=3600");
 			else
@@ -3208,6 +3213,11 @@ void HandleRequest(int fd, const HttpReq& req)
 			else if (id.rfind("photo/", 0) == 0)
 			{
 				const std::string path = FilePath(id);
+				if (!OrbisIsFile(path))
+				{
+					SendJson(fd, 404, ApiError("Not found"));
+					return;
+				}
 				if (Ext(BaseName(id), {".jxr"}) || vault::IsJxrFile(path))
 					SendJxrPreview(fd, req, path, 640, "private, max-age=3600");
 				else

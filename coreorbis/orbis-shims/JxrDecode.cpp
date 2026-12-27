@@ -40,15 +40,6 @@ const size_t kMaxFile = 64u * 1024 * 1024;
 const int kMaxDim = 16384;
 const size_t kMaxPixels = 80u * 1000u * 1000u;
 
-int AtI32(int v)
-{
-	if (v < -1000000)
-		v = -1000000;
-	if (v > 1000000000)
-		v = 1000000000;
-	return v;
-}
-
 bool DecodeBuffer(const unsigned char* data, size_t size, int maxWidth, int& outW, int& outH,
 	std::string& rgb, std::string& err)
 {
