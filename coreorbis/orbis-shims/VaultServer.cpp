@@ -49,7 +49,7 @@
 #include <vector>
 
 #ifndef GENPLUS_PS5_VERSION
-#define GENPLUS_PS5_VERSION "1.3.0"
+#define GENPLUS_PS5_VERSION "1.4.0"
 #endif
 
 // The PS5 title database embedded by coreorbis/orbis-shims/titledb.S. Weak so host builds and tools that do not
@@ -2227,6 +2227,42 @@ bool JobUploadOneMem(const Config& c, DavCache& cache, const std::string& remote
 	return true;
 }
 
+// Remote image names contain a content-hash suffix before the extension. The same source bytes always produce the
+// same suffix, so identical photos can be recognized from the directory listing alone, without downloading or
+// converting anything.
+std::string ImageBackupName(const std::string& name, bool is_jxr, const std::string& hash)
+{
+	const size_t dot = name.find_last_of('.');
+	const std::string stem = dot == std::string::npos ? name : name.substr(0, dot);
+	const std::string ext = is_jxr ? ".jpg" : (dot == std::string::npos ? "" : name.substr(dot));
+	return stem + "_" + hash + ext;
+}
+
+// Returns true when this image already exists in the remote game folder. matched_hash is true when a name with
+// the same content-hash suffix was found. Old backups (original name, or <stem>.jpg for JXR) are also recognized:
+// non-JXR files keep the old name + size rule, while a legacy JXR output is accepted as-is to avoid decoding it.
+bool RemoteImageBackedUp(const std::map<std::string, RemoteEntry>& files, const std::string& legacy_name, bool is_jxr,
+	long long source_size, const std::string& hash, bool& matched_hash)
+{
+	matched_hash = false;
+	const std::string suffix = "_" + hash;
+	for (const auto& kv : files)
+	{
+		const std::string& n = kv.first;
+		const size_t dot = n.find_last_of('.');
+		const std::string stem = dot == std::string::npos ? n : n.substr(0, dot);
+		if (stem.size() >= suffix.size() && Lower(stem.substr(stem.size() - suffix.size())) == suffix)
+		{
+			matched_hash = true;
+			return true;
+		}
+	}
+	const auto old = files.find(legacy_name);
+	if (old == files.end())
+		return false;
+	return is_jxr || old->second.size < 0 || old->second.size == source_size;
+}
+
 void JobBackupCaptures(const std::vector<std::string>& ids)
 {
 	Config c = Cfg();
@@ -2255,36 +2291,69 @@ void JobBackupCaptures(const std::vector<std::string>& ids)
 	JobProgress(total, 0, 0, 0, 0, 0);
 	for (const CaptureTask& t : tasks)
 	{
+		JobSetSpeed(0);
 		const std::string name = BaseName(t.file.rel);
 		const bool is_jxr = Ext(name, {".jxr"});
-		const std::string out_name = is_jxr ? name.substr(0, name.size() - 4) + ".jpg" : name;
+		std::string out_name = is_jxr ? name.substr(0, name.size() - 4) + ".jpg" : name;
 		// One folder per game (named, not a title id), directly under the chosen WebDAV root. No captures/, date
 		// or hex-id folders: <root>/<Game Name>/<file>.
-		const std::string rel = JoinRel(JoinRel(base, SafeFolderName(GameName(t.item.game))), out_name);
+		const std::string game_dir = JoinRel(base, SafeFolderName(GameName(t.item.game)));
 		JobSetCurrent(out_name);
 		bool sk = false;
+		bool matched_hash = false;
 		std::string e;
 		bool ok = false;
 		long long sent = t.file.size;
-		if (is_jxr)
+		if (!t.item.video)
 		{
-			std::string jpeg;
-			if (!vault::JxrToJpeg(t.file.path, 3840, jpeg, e))
+			std::string hash;
+			hash = vault::FileHash16(t.file.path, e);
+			if (hash.empty())
 			{
 				ok = false;
-				if (e.empty())
-					e = "JXR 转码失败";
-				else
-					e = "JXR 转码失败: " + e;
 			}
 			else
 			{
-				sent = (long long)jpeg.size();
-				ok = JobUploadOneMem(c, cache, rel, jpeg, sk, e);
+				const std::string legacy_name = out_name;
+				out_name = ImageBackupName(name, is_jxr, hash);
+				JobSetCurrent(out_name);
+				if (!GetDirListing(c, cache, game_dir, "", e))
+				{
+					ok = false;
+				}
+				else if (RemoteImageBackedUp(cache.dirs[game_dir], legacy_name, is_jxr, t.file.size, hash,
+					matched_hash))
+				{
+					ok = true;
+					sk = true;
+				}
+				else
+				{
+					const std::string rel = JoinRel(game_dir, out_name);
+					if (is_jxr)
+					{
+						std::string jpeg;
+						if (!vault::JxrToJpeg(t.file.path, 3840, jpeg, e))
+						{
+							ok = false;
+							if (e.empty())
+								e = "JXR 转码失败";
+							else
+								e = "JXR 转码失败: " + e;
+						}
+						else
+						{
+							sent = (long long)jpeg.size();
+							ok = JobUploadOneMem(c, cache, rel, jpeg, sk, e);
+						}
+					}
+					else
+						ok = JobUploadOne(c, cache, rel, t.file, sk, e);
+				}
 			}
 		}
 		else
-			ok = JobUploadOne(c, cache, rel, t.file, sk, e);
+			ok = JobUploadOne(c, cache, JoinRel(game_dir, out_name), t.file, sk, e);
 		if (!ok)
 		{
 			failed++;
@@ -2293,7 +2362,12 @@ void JobBackupCaptures(const std::vector<std::string>& ids)
 		else if (sk)
 		{
 			skipped++;
-			JobLog("网盘已存在，跳过: " + out_name);
+			if (t.item.video)
+				JobLog("网盘已存在，跳过: " + out_name);
+			else if (matched_hash)
+				JobLog("网盘已存在相同内容，跳过: " + out_name);
+			else
+				JobLog("网盘已存在旧备份，跳过: " + out_name);
 		}
 		else
 		{

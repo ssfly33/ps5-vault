@@ -306,6 +306,35 @@ std::string SaveHashFiles(const std::vector<SaveFile>& files, std::string& err)
 	return sha.Hex().substr(0, 16);
 }
 
+std::string FileHash16(const std::string& path, std::string& err)
+{
+	err.clear();
+	FILE* fp = fopen(path.c_str(), "rb");
+	if (!fp)
+	{
+		err = "无法打开文件: " + std::string(strerror(errno));
+		return "";
+	}
+	Sha256 sha;
+	unsigned char buf[65536];
+	for (;;)
+	{
+		const size_t n = fread(buf, 1, sizeof(buf), fp);
+		if (n)
+			sha.Update(buf, n);
+		if (n < sizeof(buf))
+			break;
+	}
+	const bool bad = ferror(fp) != 0;
+	fclose(fp);
+	if (bad)
+	{
+		err = "读取文件失败: " + path;
+		return "";
+	}
+	return sha.Hex().substr(0, 16);
+}
+
 bool SaveBuildZip(const std::vector<SaveFile>& files, const std::string& outPath, const std::string& expectedHash,
 	long long& outSize, std::string& err)
 {

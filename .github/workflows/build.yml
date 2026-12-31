@@ -46,7 +46,7 @@ jobs:
           done
           clang-18 -c coreorbis/orbis-shims/titledb.S -o build/titledb.o
           clang++-18 -std=c++17 -O1 -g -pthread -DVAULT_HOST_TEST \
-            -DGENPLUS_PS5_VERSION='"1.3.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
+              -DGENPLUS_PS5_VERSION='"1.4.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
             -Icoreorbis/include-orbis -Icoreorbis/orbis-shims -Itests \
             -I$JXR_DIR -I$JXR_DIR/common/include -I$JXR_DIR/image/sys -I$JXR_DIR/jxrgluelib \
             coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp coreorbis/orbis-shims/SaveArchive.cpp \
@@ -90,7 +90,7 @@ jobs:
       - name: Upload ELF artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PS5Vault-v1.3.0
+          name: PS5Vault-v1.4.0
           path: |
             build/ps5/PS5Vault.elf
             build/ps5/PS5Vault-helper.elf

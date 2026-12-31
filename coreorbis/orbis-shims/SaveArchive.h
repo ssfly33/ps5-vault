@@ -1,4 +1,4 @@
-// PS5 Vault: save archive helpers (ZIP with DEFLATE, no encryption).
+// PS5 Vault: content hashing and save archive helpers (ZIP with DEFLATE, no encryption).
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
@@ -13,6 +13,10 @@ struct SaveFile
 	std::string rel, path;
 	long long size = 0, mtime = 0;
 };
+
+// First 16 lowercase hex chars of the SHA-256 of a file's bytes. Used to recognize identical photos by content,
+// without converting a JXR or downloading a remote copy.
+std::string FileHash16(const std::string& path, std::string& err);
 
 // SHA-256 of the canonical save content (sorted relative paths, sizes and bytes), as 16 lowercase hex chars.
 // The same save content produces the same value even if file modification times changed.

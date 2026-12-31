@@ -374,7 +374,7 @@ body.selecting-media .tile-check,.tile.sel .tile-check{opacity:1;pointer-events:
       <div>
         <div class="eyebrow">MEDIA LIBRARY</div>
         <h1>截图与视频</h1>
-        <p>按游戏整理你的 PS5 截图和录像。备份时只上传网盘里还没有的文件，同名且大小一致的会自动跳过。</p>
+        <p>按游戏整理你的 PS5 截图和录像。照片按内容哈希保存与比对，网盘已有相同数据时直接跳过；视频按同名同大小跳过。</p>
       </div>
       <div class="hero-actions">
         <button class="btn primary" id="backupAllCaps" type="button"><svg class="i" viewBox="0 0 24 24"><use href="#i-cloud"/></svg>一键备份全部到网盘</button>

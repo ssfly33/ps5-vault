@@ -13,7 +13,7 @@
 #   2. build/ps5/PS5Vault.elf         installer + helper, with the tile files and jxrlib built in
 
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
-VERSION ?= 1.3.0
+VERSION ?= 1.4.0
 TITLE_ID ?= PSVL00001
 APP_OUT := build/app/$(TITLE_ID)
 

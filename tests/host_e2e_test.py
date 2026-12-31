@@ -5,6 +5,7 @@ Starts the real server threads (compiled with VAULT_HOST_TEST), two loopback moc
 services (WebDAV + Telegram Bot API), and drives the same HTTP API the web page uses.
 """
 import base64
+import hashlib
 import io
 import json
 import os
@@ -66,6 +67,15 @@ def check(cond, msg):
 def eq(actual, expected, msg):
     if actual != expected:
         raise AssertionError(f"{msg}: expected {expected!r}, got {actual!r}")
+
+
+def hash16(data):
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def named_image(folder, original, data, jxr=False):
+    stem, _, ext = original.rpartition(".")
+    return BASE_REMOTE + "/" + folder + "/" + stem + "_" + hash16(data) + "." + ("jpg" if jxr else ext)
 
 
 def href_for(rel, is_dir):
@@ -530,7 +540,7 @@ def run(root):
 
     # ---- captures API + static files ---------------------------------------------------------------------
     status = api("/api/status")
-    eq(status["version"], "1.3.0", "version")
+    eq(status["version"], "1.4.0", "version")
     eq(status["photos"], 6, "photo count")
     eq(status["videos"], 2, "video count")
     eq(status["saves"], 3, "save count")
@@ -664,13 +674,14 @@ def run(root):
     eq(st["webdav"]["url"], CH_BASE, "raw WebDAV URL is preserved for display")
     print("[ok] WebDAV base URL with raw Chinese + space is normalized")
 
-    # ---- WebDAV capture backup + dedup --------------------------------------------------------------------
+    # ---- WebDAV capture backup + content-hash dedup ---------------------------------------------------------
     r = api("/api/backup/captures", form=[("ids", id_a), ("ids", id_e)])
     eq(r["ok"], True, f"start capture backup: {r}")
     j = wait_job("backup-captures")
     eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 2, 2, 0, 0), f"job 1: {j}")
+    check("speed" in j and isinstance(j["speed"], int), f"job JSON should expose upload speed: {j}")
     eq(j["bytes"], len(data_a) + len(data_e), "job 1 bytes")
-    ra = BASE_REMOTE + "/Starlight Odyssey/alpha one.jpg"
+    ra = named_image("Starlight Odyssey", "alpha one.jpg", data_a)
     re_ = BASE_REMOTE + "/Starlight Odyssey/clip one.mp4"
     with WD_LOCK:
         eq(WD_FILES.get(ra), data_a, "remote A")
@@ -684,23 +695,35 @@ def run(root):
     eq(r["ok"], True, "start repeat backup")
     j = wait_job("backup-captures")
     eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 2, 0, 2, 0), f"job 2: {j}")
+    check(any("网盘已存在相同内容" in line for line in j["logs"]), "image dedup should use its content hash")
     with WD_LOCK:
         eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 2, "no PUT for files already on WebDAV")
 
-    # same name + same size on both sides is treated as already backed up (documented rule)
+    # A changed image is never mistaken for an old one just because the name and size match. It is uploaded under
+    # a new hash-suffixed name, while the previous version stays in place.
     modified_same = b"\xff\xd8\xff\xe0photo-alpha-" + b"X" * 3000
     write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", modified_same)
     r = api("/api/backup/captures", form=[("ids", id_a)])
     j = wait_job("backup-captures")
-    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 0, 1, 0), f"job same size: {j}")
-    # a different size is overwritten
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0),
+       f"job same size but different content: {j}")
+    ra_same = named_image("Starlight Odyssey", "alpha one.jpg", modified_same)
+    with WD_LOCK:
+        eq(WD_FILES.get(ra_same), modified_same, "changed content gets a new hash-named copy")
+        eq(WD_FILES.get(ra), data_a, "old version is preserved")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 3, "PUT count after same-size changed image")
+
     modified_bigger = modified_same + b"Z" * 10
     write(av / "photo/_PS5Vault/PPSA10001/alpha one.jpg", modified_bigger)
     r = api("/api/backup/captures", form=[("ids", id_a)])
     j = wait_job("backup-captures")
     eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0), f"job bigger: {j}")
+    ra_big = named_image("Starlight Odyssey", "alpha one.jpg", modified_bigger)
     with WD_LOCK:
-        eq(WD_FILES.get(ra), modified_bigger, "changed-size file overwritten")
+        eq(WD_FILES.get(ra_big), modified_bigger, "second changed image gets its own hash name")
+        eq(WD_FILES.get(ra_same), modified_same, "previous version stays")
+        eq(WD_FILES.get(ra), data_a, "first version stays")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 4, "PUT count after second changed image")
 
     # one-click "back all": all current captures
     all_ids = [it["id"] for it in api("/api/captures")["items"]]
@@ -709,18 +732,18 @@ def run(root):
     j = wait_job("backup-captures")
     eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 8, 6, 2, 0), f"job all: {j}")
     expected_remote = {
-        ra: modified_bigger,
+        ra_big: modified_bigger,
         re_: data_e,
-        BASE_REMOTE + "/Starlight Odyssey/中文 图.png": data_b,
-        BASE_REMOTE + "/Neon_ Drift_/neon.jpg": data_c,
+        named_image("Starlight Odyssey", "中文 图.png", data_b): data_b,
+        named_image("Neon_ Drift_", "neon.jpg", data_c): data_c,
         BASE_REMOTE + "/Neon_ Drift_/clip2.mp4": data_f,
-        BASE_REMOTE + "/PRAGMATA/system.jpg": data_d,
-        BASE_REMOTE + "/Starlight Odyssey/中文 截图.jpg": None,
-        BASE_REMOTE + "/Neon_ Drift_/hdr only.jpg": None,
+        named_image("PRAGMATA", "system.jpg", data_d): data_d,
+        named_image("Starlight Odyssey", "中文 截图.jxr", jxr_data, True): None,
+        named_image("Neon_ Drift_", "hdr only.jxr", jxr_data, True): None,
     }
     with WD_LOCK:
-        jxr_g = WD_FILES.get(BASE_REMOTE + "/Starlight Odyssey/中文 截图.jpg")
-        jxr_h = WD_FILES.get(BASE_REMOTE + "/Neon_ Drift_/hdr only.jpg")
+        jxr_g = WD_FILES.get(named_image("Starlight Odyssey", "中文 截图.jxr", jxr_data, True))
+        jxr_h = WD_FILES.get(named_image("Neon_ Drift_", "hdr only.jxr", jxr_data, True))
         for path, want in expected_remote.items():
             if want is None:
                 got = WD_FILES.get(path)
@@ -733,10 +756,64 @@ def run(root):
            "backup-all bytes after JXR conversion")
         check(BASE_REMOTE + "/captures" not in WD_DIRS, "no captures/ wrapper folder")
         check(BASE_REMOTE + "/Starlight Odyssey/sub dir" not in WD_DIRS, "source subfolders are flattened")
-        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 9, "total PUT count")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), 10, "total PUT count")
+        check(WD_FILES.get(ra) == data_a and WD_FILES.get(ra_same) == modified_same,
+              "hash backups keep every version instead of overwriting")
+
+    # Same bytes under a different local name (and with a different original filename) are detected from the hash
+    # suffix in the remote filename before any upload or JXR conversion.
+    dup_rel = "photo/_PS5Vault/PPSA10001/duplicate of beta.jpg"
+    write(av / dup_rel, data_b)
+    with WD_LOCK:
+        puts_before_dup = sum(1 for m, _, _ in WD_LOG if m == "PUT")
+    r = api("/api/backup/captures", form=[("ids", dup_rel)])
+    eq(r["ok"], True, f"start duplicate-content capture backup: {r}")
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 0, 1, 0),
+       f"same bytes under another name skipped: {j}")
+    check(any("网盘已存在相同内容" in line for line in j["logs"]), "cross-name duplicate should be skipped by hash")
+    with WD_LOCK:
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), puts_before_dup, "no PUT for cross-name duplicate")
+    (av / dup_rel).unlink()
+
+    # Backups created by 1.1-1.3 without the hash suffix are still recognized: non-JXR by the old name + size
+    # rule, and JXR by its old converted name. Neither is re-uploaded under a new name.
+    d_hash = named_image("PRAGMATA", "system.jpg", data_d)
+    d_legacy = BASE_REMOTE + "/PRAGMATA/system.jpg"
+    with WD_LOCK:
+        WD_FILES.pop(d_hash)
+        WD_FILES[d_legacy] = data_d
+        puts_before_legacy = sum(1 for m, _, _ in WD_LOG if m == "PUT")
+    r = api("/api/backup/captures", form=[("ids", id_d)])
+    eq(r["ok"], True, "start legacy-named image backup")
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 0, 1, 0),
+       f"legacy name+size image skipped: {j}")
+    check(any("旧备份" in line for line in j["logs"]), "legacy backup skip should be logged")
+    with WD_LOCK:
+        eq(WD_FILES.get(d_legacy), data_d, "legacy file is left untouched")
+        check(d_hash not in WD_FILES, "no renamed copy is uploaded for a legacy match")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), puts_before_legacy, "no PUT for legacy match")
+
+    g_hash = named_image("Starlight Odyssey", "中文 截图.jxr", jxr_data, True)
+    g_legacy = BASE_REMOTE + "/Starlight Odyssey/中文 截图.jpg"
+    legacy_jpeg = b"\xff\xd8old-backup\xff\xd9"
+    with WD_LOCK:
+        WD_FILES.pop(g_hash)
+        WD_FILES[g_legacy] = legacy_jpeg
+        puts_before_legacy = sum(1 for m, _, _ in WD_LOG if m == "PUT")
+    r = api("/api/backup/captures", form=[("ids", id_g)])
+    eq(r["ok"], True, "start legacy-named JXR backup")
+    j = wait_job("backup-captures")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 0, 1, 0),
+       f"legacy converted JXR skipped: {j}")
+    with WD_LOCK:
+        eq(WD_FILES.get(g_legacy), legacy_jpeg, "legacy JXR output is left untouched")
+        check(g_hash not in WD_FILES, "legacy JXR match must not be converted/uploaded again")
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), puts_before_legacy, "no PUT for legacy JXR match")
     r = api("/api/backup/captures", form=[])
     eq(r["ok"], False, "empty capture selection should fail")
-    print("[ok] WebDAV capture backup: upload, skip by name+size, overwrite changed size, nested/unicode paths")
+    print("[ok] WebDAV capture backup: hash-named images, fast content dedup, legacy backups, videos by name+size")
 
     # ---- WebDAV save backup -------------------------------------------------------------------------------
     save_ids = list(sm)
