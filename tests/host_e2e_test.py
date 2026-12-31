@@ -745,11 +745,6 @@ def run(root):
         "PPSA10002": BASE_REMOTE + "/saves/10000001/savedata_prospero/PPSA10002/",
         "CUSA20001": BASE_REMOTE + "/saves/10000001/savedata/CUSA20001/",
     }
-    save_expected = {}
-    for rel, (_, data) in save_data.items():
-        parts = rel.split("/")
-        save_expected.setdefault(parts[3], {})["/".join(parts[4:])] = data
-
     def archives_for(tid):
         prefix = archive_prefix[tid]
         with WD_LOCK:
@@ -759,6 +754,11 @@ def run(root):
     def check_archive(tid, name, blob):
         check(re.fullmatch(rf"{re.escape(tid)}_[0-9a-f]{{16}}_\d{{8}}_\d{{6}}\.zip", name) is not None,
               f"archive name format: {name}")
+        root = {"PPSA10001": save_p1, "PPSA10002": save_p2, "CUSA20001": save_p4}[tid]
+        expected = {}
+        for path_obj in sorted(root.rglob("*")):
+            if path_obj.is_file():
+                expected[path_obj.relative_to(root).as_posix()] = path_obj.read_bytes()
         try:
             zf = zipfile.ZipFile(io.BytesIO(blob))
         except zipfile.BadZipFile as e:
@@ -770,7 +770,7 @@ def run(root):
                 check((info.flag_bits & 0x1) == 0, f"archive must not be encrypted: {info.filename}")
                 eq(info.compress_type, zipfile.ZIP_DEFLATED, f"DEFLATE compression for {info.filename}")
                 got[info.filename] = zf.read(info.filename)
-            eq(got, save_expected[tid], f"archive contents for {tid}")
+            eq(got, expected, f"archive contents for {tid}")
 
     with WD_LOCK:
         puts_before_saves = sum(1 for m, _, _ in WD_LOG if m == "PUT")

@@ -145,14 +145,6 @@ void Put64(Sha256& sha, uint64_t v)
 	sha.Update(b, sizeof(b));
 }
 
-void Put32(Sha256& sha, uint32_t v)
-{
-	unsigned char b[4];
-	for (int i = 0; i < 4; i++)
-		b[i] = static_cast<unsigned char>(v >> (24 - i * 8));
-	sha.Update(b, sizeof(b));
-}
-
 bool SafeRel(const std::string& rel)
 {
 	if (rel.empty() || rel.size() > 65535 || rel.front() == '/' || rel.back() == '/')
