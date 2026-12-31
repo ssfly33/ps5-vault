@@ -13,7 +13,7 @@
 #   2. build/ps5/PS5Vault.elf         installer + helper, with the tile files and jxrlib built in
 
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
-VERSION ?= 1.2.0
+VERSION ?= 1.3.0
 TITLE_ID ?= PSVL00001
 APP_OUT := build/app/$(TITLE_ID)
 
@@ -22,7 +22,7 @@ APP_OUT := build/app/$(TITLE_ID)
 # the helper payload, and the installer (= helper + tile install)
 HELPER_SRC := coreorbis/orbis-shims/orbis_paths.cpp coreorbis/orbis-shims/ProsperoNotify.cpp \
 	coreorbis/orbis-shims/ProsperoHelper.cpp coreorbis/orbis-shims/ProsperoCrash.cpp \
-	coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp
+	coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp coreorbis/orbis-shims/SaveArchive.cpp
 CA_SRC := coreorbis/orbis-shims/vault_ca.S
 TITLE_DB_SRC := coreorbis/orbis-shims/titledb.S
 HELPER_DATA_SRC := coreorbis/orbis-shims/helper_data.S
@@ -56,7 +56,7 @@ CURL_CONFIG := $(PS5_PAYLOAD_SDK)/bin/prospero-curl-config
 CURL_CFLAGS := $(shell $(CURL_CONFIG) --cflags 2>/dev/null)
 CURL_LIBS := $(shell $(CURL_CONFIG) --static-libs 2>/dev/null)
 HOMEBREW_LIB := $(PS5_PAYLOAD_SDK)/target/user/homebrew/lib
-PS5_PAYLOAD_LIBS := $(CURL_LIBS) -L$(HOMEBREW_LIB) -ljpeg -lm -lkernel_sys -lSceNet -lSceNetCtl -lpthread -ldl
+PS5_PAYLOAD_LIBS := $(CURL_LIBS) -L$(HOMEBREW_LIB) -ljpeg -lz -lm -lkernel_sys -lSceNet -lSceNetCtl -lpthread -ldl
 
 # headers and defines for the web server and the JPEG XR wrapper
 %/orbis-shims/VaultServer.o: EXTRA_FLAGS = $(CURL_CFLAGS)

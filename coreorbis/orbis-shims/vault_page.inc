@@ -406,7 +406,7 @@ body.selecting-media .tile-check,.tile.sel .tile-check{opacity:1;pointer-events:
       <div>
         <div class="eyebrow">SAVE DATA</div>
         <h1>游戏存档</h1>
-        <p>选择主机上的游戏存档，备份到 WebDAV 的 <code>saves/</code> 目录。网盘已有且大小一致的文件会自动跳过。</p>
+        <p>选择主机上的游戏存档，打包成不加密的 ZIP 压缩包（DEFLATE）上传到 WebDAV 的 <code>saves/</code> 目录。压缩包名带内容哈希与时间，网盘已有相同内容时会直接跳过，无需下载比对。</p>
       </div>
       <div class="hero-actions">
         <button class="btn primary" id="backupAllSaves" type="button"><svg class="i" viewBox="0 0 24 24"><use href="#i-cloud"/></svg>一键备份全部存档</button>
@@ -443,10 +443,21 @@ body.selecting-media .tile-check,.tile.sel .tile-check{opacity:1;pointer-events:
         </div>
         <div class="fields">
           <div class="field full"><label for="wdUrl">WebDAV 地址</label><input class="inp" id="wdUrl" type="url" inputmode="url" placeholder="http://192.168.1.10:5244/dav" autocomplete="off" spellcheck="false"></div>
-          <div class="field"><label for="wdDir">网盘根目录</label><input class="inp" id="wdDir" type="text" placeholder="PS5Vault" autocomplete="off" spellcheck="false"><div class="tip">截图存到 &lt;目录&gt;/captures/&lt;游戏 Title ID&gt;/，存档存到 &lt;目录&gt;/saves/…</div></div>
+          <div class="field"><label for="wdDir">网盘根目录</label><input class="inp" id="wdDir" type="text" placeholder="PS5Vault" autocomplete="off" spellcheck="false"><div class="tip">截图/视频按游戏名存到 &lt;目录&gt;/&lt;游戏名&gt;/（JXR 自动转为 JPG），存档存到 &lt;目录&gt;/saves/…</div></div>
           <div class="field"><label for="wdUser">用户名</label><input class="inp" id="wdUser" type="text" autocomplete="username" spellcheck="false"></div>
           <div class="field"><label for="wdPass">密码 <span class="pw-state" id="wdPassState"></span></label><input class="inp" id="wdPass" type="password" placeholder="留空表示不修改" autocomplete="new-password"><label class="check"><input id="wdClear" type="checkbox"> 清除已保存的 WebDAV 密码</label></div>
           <div class="field full" style="grid-column:1/-1"><div class="set-actions" style="margin-top:0"><button class="btn" id="testWdBtn" type="button"><svg class="i" viewBox="0 0 24 24"><use href="#i-link"/></svg>保存并测试 WebDAV</button><span class="set-msg" id="wdTestMsg"></span></div></div>
+        </div>
+      </div>
+
+      <div class="set-card wide">
+        <div class="set-head">
+          <span class="set-ic" style="color:var(--blue);background:rgba(108,168,255,.11)"><svg class="i" viewBox="0 0 24 24"><use href="#i-save"/></svg></span>
+          <div><h2>存档压缩与保留</h2><p>存档按游戏打包为 ZIP（DEFLATE 压缩，不加密），文件名带内容哈希与上传时间。内容哈希放在文件名中，检测网盘是否已有相同数据时只需要读取目录列表，不需要下载旧存档。</p></div>
+        </div>
+        <div class="fields">
+          <div class="field"><label for="saveKeep">每个存档最多保留份数</label><input class="inp" id="saveKeep" type="number" min="0" max="100" step="1" inputmode="numeric" placeholder="5"><div class="tip">默认 5；填 0 表示不限制，也永不自动删除旧存档。</div></div>
+          <div class="field"><label>超出限制时</label><label class="check" style="margin-top:7px"><input id="savePrompt" type="checkbox"> 删除最早的存档前弹出确认提示</label><div class="tip">开启时：选择“确定”才会删除最早的旧存档；选择“取消”则保留全部旧存档，并正常上传新存档。关闭时：上传成功后自动清理最早的旧存档。</div></div>
         </div>
       </div>
 
@@ -553,10 +564,10 @@ const S = {
   capSelect:false, selCaps:new Set(), selSaves:new Set(),
   light:{items:[], idx:0}, settingsLoaded:false, jobOpen:false,
   jobTimer:null, lastJobRaw:'', lastJobRunning:false, lastJobState:'idle', lastJobKind:'none',
-  loadingCaps:false, loadingSaves:false
+  loadingCaps:false, loadingSaves:false, lastConfirmId:null
 };
 const JOB_NAMES = {'backup-captures':'WebDAV 备份 · 截图/视频','backup-saves':'WebDAV 备份 · 存档','telegram':'发送到 Telegram'};
-const JOB_STATES = {running:'进行中', done:'已完成', partial:'部分完成', error:'失败', idle:'空闲'};
+const JOB_STATES = {running:'进行中', confirm:'等待确认', done:'已完成', partial:'部分完成', error:'失败', idle:'空闲'};
 
 function toast(msg, ok=true, ms=4200){
   const box = $('toasts'); if(!box) return;
@@ -641,6 +652,22 @@ async function loadStatus(){
   else { updatePassHints(); }
   const job = st.job || {running:false, state:'idle', kind:'none'};
   updateJobUi(job);
+  if(job.state === 'confirm' && job.kind === 'backup-saves' && job.confirm && job.confirm.id){
+    if(S.lastConfirmId !== job.confirm.id){
+      S.lastConfirmId = job.confirm.id;
+      const yes = window.confirm(job.confirm.message || job.message || '游戏存档即将超出保留限制，是否删除最早的旧存档？');
+      try {
+        const r = await apiPost('/api/job/confirm', [['id', job.confirm.id], ['answer', yes ? '1' : '0']]);
+        if(r.ok === false) throw new Error(r.error || '发送确认失败');
+        toast(r.message || (yes ? '将删除旧存档并继续上传' : '将保留旧存档并继续上传'), true, 3800);
+      } catch(e){
+        S.lastConfirmId = null;
+        toast(e.message || '发送确认失败，稍后重试', false, 6000);
+      }
+    }
+  } else if(job.state !== 'confirm'){
+    S.lastConfirmId = null;
+  }
   const doneNow = S.lastJobRunning && !job.running && S.lastJobState !== 'idle' && job.state !== 'idle';
   const changedKind = job.kind !== S.lastJobKind;
   S.lastJobRunning = !!job.running; S.lastJobState = job.state || 'idle'; S.lastJobKind = job.kind || 'none';
@@ -672,6 +699,7 @@ function updateJobUi(job){
   $('jobProgress').style.width = prog + '%';
   $('jobProgressWrap').classList.toggle('indet', running && total <= 0);
   const parts = [];
+  if(running && Number(job.speed) > 0) parts.push(`速度 <b>${fmtSize(job.speed)}/s</b>`);
   if(total > 0) parts.push(`进度 <b>${done}/${total}</b>`);
   if(Number(job.uploaded) > 0) parts.push(`上传 <b>${job.uploaded}</b>`);
   if(Number(job.skipped) > 0) parts.push(`已存在跳过 <b>${job.skipped}</b>`);
@@ -965,6 +993,9 @@ function fillSettings(){
   setVal('tgApi', st.telegram.api || 'https://api.telegram.org'); setVal('tgProxy', st.telegram.proxy);
   setVal('auUser', st.auth.user || 'admin'); setVal('auPass', ''); $('auClear').checked = false;
   $('insecureTls').checked = !!st.insecure_tls;
+  const ss = st.save_settings || {};
+  setVal('saveKeep', ss.keep == null ? '5' : ss.keep);
+  $('savePrompt').checked = ss.prompt !== false;
   updatePassHints();
 }
 function collectSettings(){
@@ -983,6 +1014,8 @@ function collectSettings(){
   if($('auPass').value) f.push(['auth_pass', $('auPass').value]);
   if($('auClear').checked) f.push(['clear_auth_pass', '1']);
   if($('insecureTls').checked) f.push(['insecure_tls', '1']);
+  f.push(['save_keep', $('saveKeep').value.trim() === '' ? '5' : $('saveKeep').value.trim()]);
+  f.push(['save_prompt', $('savePrompt').checked ? '1' : '0']);
   return f;
 }
 async function saveSettings(show=true){

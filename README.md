@@ -18,7 +18,7 @@
 
 从 **1.1.0** 起，它改为一个**装在 PS5 媒体页面（Media）的网页磁贴**：和 Web File Manager / Payload Manager 的网页入口类似，打开磁贴会直接在 PS5 自带浏览器里进入本机网页管理器；手机或电脑连接同一局域网后访问 `http://<PS5 IP>:8090/` 即可操作。安装与配置由一个 ELF 完成，后台 helper 提供网页、扫描、备份和 Telegram 服务。
 
-> 当前版本 **1.2.0**，应用 Title ID 为 **PSVL00001**。项目最初基于 [Captures for PS5](https://github.com/The7mirrors/ps5-captures) 的原生应用外壳重写；1.1.0 起用自带的纯网页磁贴安装流程取代原生界面，1.2.0 改为由 Payload Manager 在开机时自动拉起 helper。
+> 当前版本 **1.3.0**，应用 Title ID 为 **PSVL00001**。项目最初基于 [Captures for PS5](https://github.com/The7mirrors/ps5-captures) 的原生应用外壳重写；1.1.0 起用自带的纯网页磁贴安装流程取代原生界面，1.2.0 改为由 Payload Manager 在开机时自动拉起 helper，1.3.0 加入存档 ZIP 压缩归档、基于内容哈希的快速去重、上传速度显示与存档保留管理。
 
 ![媒体库](docs/screenshots/media.png)
 
@@ -43,9 +43,9 @@
 - **多选与批量操作**：多选、全选当前列表；批量备份到 WebDAV、发送到 Telegram、删除。删除前会确认，确认后同时删除采集文件与其缩略图。
 - **查看与播放**：图片大图预览、左右切换；视频在浏览器内播放；支持直接下载原文件。
 - **WebDAV 增量备份**：一键备份全部截图/视频，或只备份选中的文件。写入前先查询远端目录，同名且大小一致的文件会跳过，因此重复执行不会重复上传。截图/视频直接按**游戏名文件夹**平铺保存，不创建 `captures/`、日期或十六进制子目录。WebDAV 地址和远端目录支持中文、空格等字符。
-- **存档备份**：扫描主机上的 PS5 / PS4 存档目录，可多选或一键备份全部存档到 WebDAV。
+- **存档压缩归档**：扫描主机上的 PS5 / PS4 存档目录，每个存档打包为一个标准 ZIP（DEFLATE 压缩，**不加密**）上传。压缩包名带内容哈希与时间；相同内容只上传一次。支持设置每个存档最多保留份数，超出时可按提示删除最早的旧存档，也可以选择保留并继续上传。
 - **Telegram 机器人**：为选中的图片/视频选择合适的 Bot API 发送方式，附带“游戏名 · 文件名”说明文字。
-- **浏览器管理器**：适配桌面、手机和 PS5 自带浏览器，显示备份/发送进度、结果与日志；支持可选的登录密码保护。
+- **浏览器管理器**：适配桌面、手机和 PS5 自带浏览器，显示备份/发送进度、**实时上传速度**、结果与日志；支持可选的登录密码保护。
 - **媒体页磁贴**：安装为 `applicationCategoryType: 65536` 的网页磁贴，带图标和本地化名称；打开即可进入网页管理器。
 
 ## 安装到 PS5
@@ -76,6 +76,8 @@
 `PS5Vault-helper.elf` 是只启动 helper、不安装磁贴的版本；安装器会自动把它放到 `/data/ps5vault/PS5Vault-helper.elf` 与 PLDMGR 本地载荷目录，也可手动由 elfldr 加载。
 
 **从 1.0.0 / 1.1.x 升级：** 1.2.0 改用新的 Title ID `PSVL00001`，会删除旧 `PPSA99188` 的 `/user/app`、`/user/appmeta` 和 `/data/homebrew` 目录，以清掉会导致重启后重新启动旧程序的原生磁贴记录。安装后请**重启一次 PS5**，让新的触发器和 helper 自动加载配置生效；如果媒体页仍短暂显示同名旧磁贴，重启后应消失。
+
+**从 1.2.0 升级到 1.3.0：** Title ID 与磁贴不变；发送新版安装器并重启 PS5（或先停止旧 helper 再运行新版），让 `8090` 端口切换到 1.3.0。旧版按文件上传的存档副本不会被删除，新版本只管理 `saves/<用户 ID>/<存档类型>/<Title ID>/` 下的 `<TitleID>_<哈希>_<时间>.zip` 压缩包。
 
 ## 使用说明
 
@@ -117,12 +119,14 @@
     └── <用户 ID>/
         └── <savedata_prospero | savedata>/
             └── <游戏 Title ID>/
-                └── <存档目录内的相对路径>
+                └── <TitleID>_<16 位内容哈希>_<YYYYMMDD_HHMMSS>.zip
 ```
 
 `<游戏名>` 来自内置游戏标题库、`appmeta` 或手动覆盖，并会替换 Windows/WebDAV 不允许的字符（`\ / : * ? " < > |` → `_`），去除首尾空格和句点。不同游戏如果名称清洗后相同，会共用同一个文件夹；如果希望改名，见下文“游戏名覆盖”。
 
-**“已存在”如何判断：** 上传每个文件前，程序用 `PROPFIND` 列出远端目标目录，再按文件名比较大小。远端存在同名文件且大小相同（或远端未报告大小）时直接跳过，计入“已存在跳过”；远端大小不同则重新上传覆盖。JXR 转成 JPG 后按转换后的 JPG 大小比较，文件名也使用 `.jpg`。它不是内容哈希校验：如果远端文件被替换成同样大小的不同内容，仍会被视为已存在。部分 WebDAV 服务实现不返回文件大小，这时可能重复上传。
+**截图/视频如何判断“已存在”：** 写入前用 `PROPFIND` 列出远端目标目录，再按文件名比较大小。远端存在同名文件且大小相同（或远端未报告大小）时直接跳过，计入“已存在跳过”；远端大小不同则重新上传覆盖。JXR 转成 JPG 后按转换后的 JPG 大小比较，文件名也使用 `.jpg`。这部分不是内容哈希校验：如果远端文件被替换成同样大小的不同内容，仍会被视为已存在。部分 WebDAV 服务实现不返回文件大小，这时可能重复上传。
+
+**存档如何判断“已存在”：** 上传前在主机上计算存档内容哈希（对按相对路径排序的文件名、大小与文件内容做 SHA-256，取前 16 位十六进制），再把它写入压缩包名。每个存档目录在一次任务中只列一次远端目录；只要目录里已有同名 `TitleID_<同一哈希>_<时间>.zip` 就跳过，**不需要下载旧存档，也不需要逐文件发送 HEAD/PROPFIND**。旧压缩包按时间戳排序，用于保留份数清理。
 
 **游戏名覆盖：** 编辑 `/data/ps5vault/games.tsv`（首次使用可自行创建），每行 `<Title ID><TAB><显示名>`，`#` 开头为注释，例如：
 
@@ -162,6 +166,13 @@ PPSA02530	PRAGMATA（自定义名）
 
 **游戏存档** 页会扫描 `/user/home/<用户ID>/savedata_prospero`（PS5 存档）和 `/user/home/<用户ID>/savedata`（PS4 兼容存档）下至少包含一个文件的标题目录。可以多选后 **备份所选存档**，或点击 **一键备份全部存档**。
 
+- 每个存档会打包为一个标准 ZIP（DEFLATE 压缩，**不加密**），保留存档目录内的相对路径。压缩包上传到 `saves/<用户ID>/<savedata_prospero|savedata>/<Title ID>/`，命名为 `<TitleID>_<内容哈希前 16 位>_<上传时间 YYYYMMDD_HHMMSS>.zip`，例如 `PPSA10001_a1b2c3d4e5f60718_20260101_001234.zip`。时间来自主机本地时钟，用来区分同一内容的不同版本。
+- **快速去重**：内容哈希直接放在压缩包名中；每次任务对每个存档目录只做一次 `PROPFIND` 目录列表，发现相同 `<TitleID>_<哈希>_*.zip` 就跳过，无需下载旧压缩包。上传前仍会实时流式读取并压缩存档，并在压缩时复核哈希，若文件在备份过程中被游戏改写会标记失败，不会上传不一致的压缩包。
+- **保留份数**：在“备份设置 → 存档压缩与保留”中设置**每个存档最多保留份数**（默认 `5`，范围 `0–100`，`0` 表示不限制且不自动删除）。只统计该存档目录下符合上述命名格式的 `.zip` 压缩包。
+  - 开启 **删除最早的存档前弹出确认提示**（默认开启）时，若上传新压缩包后会超出份数，网页会提示“某游戏存档即将超出限制”并列出最早要删除的压缩包名；选择“确定”才会在新压缩包上传成功后删除这些旧压缩包，选择“取消”则**保留全部旧存档并依然正常上传新存档**。确认提示 5 分钟未响应时按“取消”处理。
+  - 关闭提示时，超出限制的旧压缩包会在新压缩包**上传成功后**自动删除最早的若干个。
+  - 新压缩包上传失败时不会删除旧存档；若网盘已有相同内容而跳过上传，也不会触发清理。页面任务的“删除旧存档 N 个”和最终状态会报告删除结果。
+- 任务卡在运行时显示实时上传速度（如 `1.8 MB/s`），同时显示进度、已传大小、跳过/失败数量；该速度来自当前 PUT 上传的进度回调。
 - 存档只支持**备份到 WebDAV**，当前版本不提供从网盘恢复到 PS5 的界面或 API。
 - 建议先退出正在运行的游戏再备份，避免备份到写入过程中的不一致存档。
 - 存档可能包含账号与游戏进度信息；WebDAV 远端目录请设置为受信位置。
@@ -187,6 +198,7 @@ PPSA02530	PRAGMATA（自定义名）
 | `/data/pldmgr/autoload.txt` | PLDMGR 开机自动加载列表；安装器会追加 `local/ps5vault-helper` |
 | `/data/homebrew/PPSA99188` | 1.0/1.1 遗留原生目录；1.2.0 安装时自动删除 |
 | `/data/ps5vault/logs/` | 安装器/helper 日志及页面设置中可查看的任务日志 |
+| `/data/ps5vault/tmp/` | 存档 ZIP 压缩时的临时文件，上传或失败后自动清理 |
 | `/user/av_contents/photo`、`/user/av_contents/video` | 截图与视频来源；程序只读取，删除操作除外 |
 | `/user/av_contents/thumbnails` | 主机缩略图，包括 `13.x` 的 `.jxr.jxr`；删除采集项目时一并清理 |
 | `/user/appmeta/<Title ID>/` | 游戏名称与图标来源 |
@@ -198,9 +210,10 @@ PPSA02530	PRAGMATA（自定义名）
 - **JXR 预览是转码而非原生显示**：PS5 浏览器不支持 JPEG XR，本程序将 `.jxr` 按 HDR PQ → Rec.709 → SDR 的管线映射后输出 JPEG（预览最大 2560 像素宽、缩略图 640 像素宽），极端高亮和色彩可能与主机 HDR 输出略有差异。原文件不受影响。
 - **首次预览较慢**：每张 JXR 缩略图首次打开时需要主机现场解码，12 张截图在 13.60 上首次加载约需二十多秒；之后在 helper 本次运行期间会命中内存缓存（同一张图约 5–15 毫秒）。helper 重启后缓存清空。
 - **不转码视频**：上传/发送的是原始文件。PS5 录制的 MP4 可正常备份和播放；`.webm` 可能无法被部分手机浏览器或 Telegram 客户端直接播放，Telegram 会将其作为文件发送。原版 Captures 的 WebM→MP4 转码功能已被移除。
-- **存档仅备份**：不支持恢复、云同步合并或删除远端存档。
+- **存档仅备份**：只支持把 ZIP 压缩包备份到 WebDAV，不支持从网盘恢复到 PS5；存档 ZIP 不加密，请把网盘目录设置为受信位置。
 - **删除不可恢复**：页面上的删除会直接从 PS5 文件系统移除文件；已上传到 WebDAV 或已发送到 Telegram 的副本不受影响。
-- **WebDAV 去重只看名称与大小**：不做哈希或时间戳校验，见上文说明。
+- **WebDAV 去重规则不同**：截图/视频按“同名 + 同大小”跳过，不做内容校验；存档按压缩包名中的内容哈希跳过，不会下载旧压缩包。
+- **存档保留清理不可撤销**：开启保留份数后，超出限制的旧 ZIP 可能在无提示或确认后被删除；保留份数为 `0` 可完全关闭自动清理。压缩包按文件名中的时间戳排序，若主机时钟严重错误，排序可能不符合实际上传先后。
 - **Telegram 受 Bot API 限制**：超过当前 Bot API 上传上限的文件无法发送；JXR 会先转码，失败时不会回退发送原文件。
 - **端口与服务**：网页管理器监听 `8090`（局域网），控制端口 `9095` 只监听本机回环地址。
 - **升级 helper**：后台 helper 启动后不会自行退出。安装新版本前请先重启 PS5（或停止旧的 helper 进程），否则旧的 helper 会继续占用 `8090`，新的 helper 会直接退出，页面仍然由旧代码提供。1.2.0 安装完成后重启一次 PS5，PLDMGR 会从 `/data/pldmgr/payloads/local/ps5vault-helper/` 启动新版本。
@@ -238,10 +251,10 @@ make -j"$(nproc)"
 
 ### 3. 主机侧测试
 
-`VaultServer.cpp` 和 `JxrDecode.cpp` 可以在 Linux 上脱离 PS5 编译，用标准 `libcurl`、`libjpeg` 和测试 shim 运行完整的 API 端到端测试（WebDAV 模拟、Telegram 模拟、JXR 缩略图/预览/发送、中文路径、去重、删除、存档、鉴权等）：
+`VaultServer.cpp`、`SaveArchive.cpp` 和 `JxrDecode.cpp` 可以在 Linux 上脱离 PS5 编译，用标准 `libcurl`、`libjpeg`、`zlib` 和测试 shim 运行完整的 API 端到端测试（WebDAV 模拟、Telegram 模拟、JXR 缩略图/预览/发送、中文路径、去重、删除、ZIP 存档与保留确认、鉴权等）：
 
 ```sh
-sudo apt-get install -y clang-18 libcurl4-openssl-dev libjpeg-dev python3
+sudo apt-get install -y clang-18 libcurl4-openssl-dev libjpeg-dev zlib1g-dev python3
 mkdir -p build/jxr
 JXR=deps/jxrlib
 JXR_FLAGS="-O2 -fPIC -w -D__ANSI__ -DDISABLE_PERF_MEASUREMENT -I$JXR -I$JXR/common/include -I$JXR/image/sys -I$JXR/jxrgluelib"
@@ -256,12 +269,12 @@ for src in image/sys/adapthuff.c image/sys/image.c image/sys/strcodec.c image/sy
 done
 clang-18 -c coreorbis/orbis-shims/titledb.S -o build/titledb.o
 clang++-18 -std=c++17 -O1 -g -pthread -DVAULT_HOST_TEST \
-  -DGENPLUS_PS5_VERSION='"1.2.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
+  -DGENPLUS_PS5_VERSION='"1.3.0"' -D__ANSI__ -DDISABLE_PERF_MEASUREMENT \
   -Icoreorbis/include-orbis -Icoreorbis/orbis-shims -Itests \
   -I$JXR -I$JXR/common/include -I$JXR/image/sys -I$JXR/jxrgluelib \
-  coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/JxrDecode.cpp \
+  coreorbis/orbis-shims/VaultServer.cpp coreorbis/orbis-shims/SaveArchive.cpp coreorbis/orbis-shims/JxrDecode.cpp \
   tests/vault_host_shim.cpp tests/host_server.cpp build/titledb.o build/jxr/*.o \
-  -lcurl -ljpeg -lm -o build/vault_host_server
+  -lcurl -ljpeg -lz -lm -o build/vault_host_server
 python3 tests/host_e2e_test.py
 ```
 
@@ -272,6 +285,7 @@ python3 tests/host_e2e_test.py
 | 路径 | 说明 |
 | --- | --- |
 | `coreorbis/orbis-shims/VaultServer.cpp` | HTTP 服务、WebDAV 客户端、Telegram 客户端、后台任务、扫描逻辑、JXR 预览缓存 |
+| `coreorbis/orbis-shims/SaveArchive.*` | 存档内容哈希（SHA-256）、ZIP 打包（zlib DEFLATE，无加密）与压缩包时间戳 |
 | `coreorbis/orbis-shims/JxrDecode.*` | jxrlib 封装、HDR→SDR 色调映射、JPEG 输出 |
 | `coreorbis/orbis-shims/vault_page.inc` | 内置网页管理器（单文件 HTML/CSS/JS） |
 | `deps/jxrlib/` | vendored jxrlib（New BSD，微软 JPEG XR 参考实现） |
@@ -292,7 +306,7 @@ python3 tests/host_e2e_test.py
 - **JXR 预览显示失败**：接口会返回 HTTP 500，并在 helper 日志写入 `[vault] JXR preview failed for <path>: <reason>`；把日志内容与截图样本一并反馈。原件仍可下载和备份。
 - **WebDAV 测试失败**：检查 URL 是否包含 `/dav`、中文路径是否能在 OpenList 后台访问、账号是否具有 WebDAV 写入权限、OpenList 服务是否可从 PS5 访问。自签 HTTPS 证书可尝试“忽略 TLS 证书校验”。
 - **Telegram 测试或发送失败**：确认 Bot Token 正确、先与机器人建立会话、群组中已加入机器人、代理可用。错误信息会显示 Telegram API 的返回描述。
-- **备份显示跳过但没有上传**：远端已存在同名同大小文件时这是预期行为；如需重新上传，可更换网盘根目录，或在 OpenList 中删除对应远端文件。
+- **备份显示跳过但没有上传**：截图/视频在远端已有同名同大小文件时属于预期跳过；存档在远端已有哈希相同的压缩包时也按预期跳过。如需重新上传，可更换网盘根目录，或在 OpenList 中删除对应远端文件。
 
 ## 致谢与许可
 
@@ -305,4 +319,4 @@ python3 tests/host_e2e_test.py
 
 ---
 
-<p align="center"><sub>PS5 Vault 1.2.0 · 本地运行，数据只发往你主动配置的 WebDAV 或 Telegram。</sub></p>
+<p align="center"><sub>PS5 Vault 1.3.0 · 本地运行，数据只发往你主动配置的 WebDAV 或 Telegram。</sub></p>

@@ -5,8 +5,10 @@ Starts the real server threads (compiled with VAULT_HOST_TEST), two loopback moc
 services (WebDAV + Telegram Bot API), and drives the same HTTP API the web page uses.
 """
 import base64
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -353,6 +356,17 @@ def wait_job(kind, timeout=40):
     return wait_until(f"job {kind}", poll, timeout=timeout)
 
 
+def wait_job_state(kind, state, timeout=40):
+    def poll():
+        j = api("/api/job")
+        if j["kind"] == kind and j["state"] == state:
+            return j
+        if not j["running"] and j["state"] in ("done", "partial", "error"):
+            raise AssertionError(f"job {kind} ended as {j['state']} while waiting for {state}: {j}")
+        return None
+    return wait_until(f"job {kind} state {state}", poll, timeout=timeout)
+
+
 def main():
     global HTTP_SERVERS, SERVER_LOG, SERVER_PROC, ROOT_DIR
     if not SERVER_BIN.is_file():
@@ -506,6 +520,8 @@ def run(root):
     eq(code, 200, "page without auth configured correctly")
     check(b"PS5 Vault" in body and b"/api/captures" in body, "page should be the Vault manager HTML")
     check("媒体库".encode("utf-8") in body, "page should contain the Chinese UI")
+    for needle in ("saveKeep", "savePrompt", "/api/job/confirm", "等待确认", "速度", "ZIP"):
+        check(needle.encode("utf-8") in body, f"page should contain new save archive UI element: {needle}")
     code, _, _ = raw_request("POST", "/api/backup/captures", form=[("ids", id_a)], auth=ADMIN, action=False)
     eq(code, 403, "POST without X-Vault-Action must be rejected")
     code, _, _ = raw_request("POST", "/api/backup/captures", form=[("ids", id_a)], auth=("admin", "x"), action=True)
@@ -514,7 +530,7 @@ def run(root):
 
     # ---- captures API + static files ---------------------------------------------------------------------
     status = api("/api/status")
-    eq(status["version"], "1.2.0", "version")
+    eq(status["version"], "1.3.0", "version")
     eq(status["photos"], 6, "photo count")
     eq(status["videos"], 2, "video count")
     eq(status["saves"], 3, "save count")
@@ -524,6 +540,7 @@ def run(root):
     eq(status["telegram"]["token_set"], True, "telegram token set flag")
     eq(status["telegram"]["api"], TG_API, "telegram api in status")
     eq(status["auth"]["pass_set"], True, "auth password set flag")
+    eq(status["save_settings"], {"keep": 5, "prompt": True}, "default save retention settings")
 
     caps = api("/api/captures")
     items = {it["id"]: it for it in caps["items"]}
@@ -723,19 +740,146 @@ def run(root):
 
     # ---- WebDAV save backup -------------------------------------------------------------------------------
     save_ids = list(sm)
+    archive_prefix = {
+        "PPSA10001": BASE_REMOTE + "/saves/10000001/savedata_prospero/PPSA10001/",
+        "PPSA10002": BASE_REMOTE + "/saves/10000001/savedata_prospero/PPSA10002/",
+        "CUSA20001": BASE_REMOTE + "/saves/10000001/savedata/CUSA20001/",
+    }
+    save_expected = {}
+    for rel, (_, data) in save_data.items():
+        parts = rel.split("/")
+        save_expected.setdefault(parts[3], {})["/".join(parts[4:])] = data
+
+    def archives_for(tid):
+        prefix = archive_prefix[tid]
+        with WD_LOCK:
+            return {k[len(prefix):]: v for k, v in WD_FILES.items()
+                    if k.startswith(prefix) and "/" not in k[len(prefix):]}
+
+    def check_archive(tid, name, blob):
+        check(re.fullmatch(rf"{re.escape(tid)}_[0-9a-f]{{16}}_\d{{8}}_\d{{6}}\.zip", name) is not None,
+              f"archive name format: {name}")
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(blob))
+        except zipfile.BadZipFile as e:
+            raise AssertionError(f"invalid ZIP archive {name}: {e}")
+        with zf:
+            eq(zf.testzip(), None, f"ZIP CRC check {name}")
+            got = {}
+            for info in zf.infolist():
+                check((info.flag_bits & 0x1) == 0, f"archive must not be encrypted: {info.filename}")
+                eq(info.compress_type, zipfile.ZIP_DEFLATED, f"DEFLATE compression for {info.filename}")
+                got[info.filename] = zf.read(info.filename)
+            eq(got, save_expected[tid], f"archive contents for {tid}")
+
+    with WD_LOCK:
+        puts_before_saves = sum(1 for m, _, _ in WD_LOG if m == "PUT")
     r = api("/api/backup/saves", form=[("ids", x) for x in save_ids])
     eq(r["ok"], True, f"start save backup: {r}")
     j = wait_job("backup-saves")
-    want_save_bytes = sum(len(d) for _, d in save_data.values())
-    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"], j["bytes"]),
-       ("done", 4, 4, 0, 0, want_save_bytes), f"save job: {j}")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]),
+       ("done", 3, 3, 0, 0), f"save job: {j}")
+    check("speed" in j and isinstance(j["speed"], int), f"job JSON should expose upload speed: {j}")
+    archived = {}
+    for tid in archive_prefix:
+        arch = archives_for(tid)
+        eq(len(arch), 1, f"one ZIP archive for {tid}: {list(arch)}")
+        name, blob = next(iter(arch.items()))
+        check_archive(tid, name, blob)
+        archived[tid] = (name, blob)
+    eq(j["bytes"], sum(len(blob) for _, blob in archived.values()), "save job bytes = ZIP archive bytes")
     with WD_LOCK:
-        for rel, (_, data) in save_data.items():
-            eq(WD_FILES.get(BASE_REMOTE + "/" + rel), data, f"remote save {rel}")
-    r = api("/api/backup/saves", form=[("ids", x) for x in save_ids])
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), puts_before_saves + 3, "one PUT per save archive")
+        check(not any("sce_sdmemory" in k and k.startswith(BASE_REMOTE + "/saves/") for k in WD_FILES),
+              "save files must be stored as archives, not as loose files")
+        check(not any(k.startswith(BASE_REMOTE + "/saves/10000001/savedata_prospero/PPSA10001/2026")
+                      for k in WD_FILES), "no stray unarchived save files")
+
+    # Unchanged content is skipped by the hash in the archive name, even when mtimes changed.
+    old_arch_10002 = archives_for("PPSA10002")
+    os.utime(save_p2 / "sce_sdmemory/data.bin", (1700000000, 1700000000))
+    r = api("/api/backup/saves", form=[("ids", "save/savedata_prospero/10000001/PPSA10002")])
+    eq(r["ok"], True, "start same-content save backup")
     j = wait_job("backup-saves")
-    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 4, 0, 4, 0), f"save repeat: {j}")
-    print("[ok] WebDAV save backup: all files under saves/, nested files, repeat all skipped")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 0, 1, 0),
+       f"same-content save skipped: {j}")
+    eq(archives_for("PPSA10002"), old_arch_10002, "mtime-only change must not create a new archive")
+    with WD_LOCK:
+        eq(sum(1 for m, _, _ in WD_LOG if m == "PUT"), puts_before_saves + 3, "no PUT for duplicate save")
+
+    r = api("/api/settings", form=[("save_keep", "101")])
+    eq(r["ok"], False, "save_keep above 100 must be rejected")
+    r = api("/api/settings", form=[("save_keep", "1"), ("save_prompt", "1")])
+    eq(r["ok"], True, f"enable save retention prompt: {r}")
+    eq(api("/api/status")["save_settings"], {"keep": 1, "prompt": True}, "save retention settings stored")
+
+    first_10001 = archived["PPSA10001"][0]
+    write(save_p1 / "sce_sdmemory/data.bin", b"S2-" + b"2" * 254)
+    r = api("/api/backup/saves", form=[("ids", "save/savedata_prospero/10000001/PPSA10001")])
+    eq(r["ok"], True, "start save backup that needs confirmation")
+    jc = wait_job_state("backup-saves", "confirm")
+    check(jc["running"] and jc["confirm"]["id"] > 0, f"job should wait for confirmation: {jc}")
+    eq(jc["confirm"]["archives"], [first_10001], "confirmation lists the oldest archive")
+    check("Starlight Odyssey" in jc["confirm"]["message"] and "是否删除" in jc["confirm"]["message"],
+          f"prompt names the game and asks for deletion: {jc['confirm']}")
+    r = api("/api/job/confirm", form=[("id", str(jc["confirm"]["id"] + 12345)), ("answer", "0")])
+    eq(r["ok"], False, "stale confirmation id must be rejected")
+    eq(api("/api/job")["state"], "confirm", "job keeps waiting after rejected confirmation")
+    r = api("/api/job/confirm", form=[("id", str(jc["confirm"]["id"])), ("answer", "0")])
+    eq(r["ok"], True, f"decline deletion: {r}")
+    j = wait_job("backup-saves")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0),
+       f"declined deletion still uploads: {j}")
+    check(any("选择保留旧存档" in line for line in j["logs"]), "decline decision should be logged")
+    arch = archives_for("PPSA10001")
+    eq(len(arch), 2, "declining keeps old archive and adds the new one")
+    check(first_10001 in arch, "old archive kept after declining")
+    second_10001 = next(n for n in arch if n != first_10001)
+    check_archive("PPSA10001", second_10001, arch[second_10001])
+    archived["PPSA10001"] = (second_10001, arch[second_10001])
+
+    write(save_p1 / "sce_sdmemory/data.bin", b"S3-" + b"3" * 254)
+    r = api("/api/backup/saves", form=[("ids", "save/savedata_prospero/10000001/PPSA10001")])
+    eq(r["ok"], True, "start save backup that will delete old archives")
+    jc = wait_job_state("backup-saves", "confirm")
+    eq(set(jc["confirm"]["archives"]), {first_10001, second_10001}, "both old archives listed oldest first")
+    r = api("/api/job/confirm", form=[("id", str(jc["confirm"]["id"])), ("answer", "1")])
+    eq(r["ok"], True, f"confirm deletion: {r}")
+    j = wait_job("backup-saves")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0),
+       f"confirmed deletion job: {j}")
+    check("删除旧存档 2 个" in j["message"], f"job summary reports deleted archives: {j['message']}")
+    arch = archives_for("PPSA10001")
+    eq(len(arch), 1, "keep limit 1 leaves only the new archive")
+    check(first_10001 not in arch and second_10001 not in arch, "only oldest archives are removed")
+    third_10001 = next(iter(arch))
+    check_archive("PPSA10001", third_10001, arch[third_10001])
+    with WD_LOCK:
+        check(not any(first_10001 in k or second_10001 in k for k in WD_FILES), "deleted archives removed from WebDAV")
+
+    r = api("/api/settings", form=[("save_keep", "1"), ("save_prompt", "0")])
+    eq(r["ok"], True, f"disable save retention prompt: {r}")
+    write(save_p1 / "sce_sdmemory/data.bin", b"S4-" + b"4" * 254)
+    r = api("/api/backup/saves", form=[("ids", "save/savedata_prospero/10000001/PPSA10001")])
+    eq(r["ok"], True, "start save backup with prompt disabled")
+    j = wait_job("backup-saves")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0),
+       f"automatic deletion job: {j}")
+    check(any("已删除旧存档" in line for line in j["logs"]), "automatic deletion should be logged")
+    arch = archives_for("PPSA10001")
+    eq(len(arch), 1, "automatic cleanup enforces keep limit")
+    check(third_10001 not in arch, "automatic cleanup removed the oldest archive")
+
+    r = api("/api/settings", form=[("save_keep", "0"), ("save_prompt", "1")])
+    eq(r["ok"], True, "disable save retention limit")
+    write(save_p1 / "sce_sdmemory/data.bin", b"S5-" + b"5" * 254)
+    r = api("/api/backup/saves", form=[("ids", "save/savedata_prospero/10000001/PPSA10001")])
+    eq(r["ok"], True, "start save backup with unlimited retention")
+    j = wait_job("backup-saves")
+    eq((j["state"], j["total"], j["uploaded"], j["skipped"], j["failed"]), ("done", 1, 1, 0, 0),
+       f"unlimited retention job: {j}")
+    eq(len(archives_for("PPSA10001")), 2, "keep=0 never deletes old archives and does not prompt")
+    print("[ok] WebDAV save backup: unencrypted DEFLATE ZIPs, timestamp+hash names, dedupe by hash, retention prompt")
 
     # ---- Telegram -----------------------------------------------------------------------------------------
     with TG_LOCK:

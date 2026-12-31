@@ -9,6 +9,7 @@
 #include "VaultServer.h"
 #include "JxrDecode.h"
 #include "OrbisPaths.h"
+#include "SaveArchive.h"
 
 #include <curl/curl.h>
 
@@ -27,7 +28,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -46,7 +49,7 @@
 #include <vector>
 
 #ifndef GENPLUS_PS5_VERSION
-#define GENPLUS_PS5_VERSION "1.2.0"
+#define GENPLUS_PS5_VERSION "1.3.0"
 #endif
 
 // The PS5 title database embedded by coreorbis/orbis-shims/titledb.S. Weak so host builds and tools that do not
@@ -166,6 +169,8 @@ struct Config
 	std::string tg_proxy;
 	std::string auth_user = "admin", auth_pass;
 	bool insecure_tls = false;
+	int save_keep = 5;
+	bool save_prompt = true;
 };
 
 std::mutex g_cfg_lock;
@@ -259,6 +264,13 @@ Config ReadConfigUnlocked()
 			c.auth_pass = v;
 		else if (k == "insecure_tls")
 			c.insecure_tls = v == "1" || Lower(v) == "true";
+		else if (k == "save_keep")
+		{
+			const long n = strtol(v.c_str(), nullptr, 10);
+			c.save_keep = n < 0 ? 0 : n > 100 ? 100 : int(n);
+		}
+		else if (k == "save_prompt")
+			c.save_prompt = !(v == "0" || Lower(v) == "false");
 	}
 	fclose(f);
 	return c;
@@ -308,6 +320,8 @@ bool SaveConfig(const Config& c, std::string& err)
 	fprintf(f, "auth_user=%s\n", EncVal(c.auth_user).c_str());
 	fprintf(f, "auth_pass=%s\n", EncVal(c.auth_pass).c_str());
 	fprintf(f, "insecure_tls=%d\n", c.insecure_tls ? 1 : 0);
+	fprintf(f, "save_keep=%d\n", c.save_keep);
+	fprintf(f, "save_prompt=%d\n", c.save_prompt ? 1 : 0);
 	const bool ok = fflush(f) == 0;
 	fclose(f);
 	if (!ok || rename(tmp.c_str(), path.c_str()) != 0)
@@ -1547,6 +1561,53 @@ bool GetDirListing(const Config& c, DavCache& cache, const std::string& effRel, 
 	return true;
 }
 
+void JobSetSpeed(long long bps);
+
+struct UploadMeter
+{
+	long long lastBytes = 0;
+	long long lastMs = 0;
+};
+
+long long UploadNowMs()
+{
+	struct timeval tv;
+	gettimeofday(&tv, nullptr);
+	return (long long)tv.tv_sec * 1000LL + (long long)tv.tv_usec / 1000LL;
+}
+
+int CurlUploadProgress(void* data, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
+{
+	(void)dltotal;
+	(void)dlnow;
+	(void)ultotal;
+	UploadMeter* m = static_cast<UploadMeter*>(data);
+	const long long up = (long long)ulnow;
+	const long long now = UploadNowMs();
+	if (m->lastMs == 0)
+	{
+		m->lastMs = now;
+		m->lastBytes = up;
+		return 0;
+	}
+	const long long dt = now - m->lastMs;
+	if (dt >= 200)
+	{
+		const long long db = up >= m->lastBytes ? up - m->lastBytes : 0;
+		JobSetSpeed(db > 0 ? db * 1000 / dt : 0);
+		m->lastBytes = up;
+		m->lastMs = now;
+	}
+	return 0;
+}
+
+void AttachUploadMeter(CURL* h, UploadMeter& meter)
+{
+	curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, CurlUploadProgress);
+	curl_easy_setopt(h, CURLOPT_XFERINFODATA, &meter);
+}
+
 bool DavPutFile(const Config& c, const std::string& effRel, const LocalFile& f, std::string& err)
 {
 	FILE* fp = fopen(f.path.c_str(), "rb");
@@ -1575,6 +1636,8 @@ bool DavPutFile(const Config& c, const std::string& effRel, const LocalFile& f, 
 	curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, curl_off_t(f.size));
 	curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
 	curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+	UploadMeter meter;
+	AttachUploadMeter(h, meter);
 	long status = 0;
 	std::string body, e;
 	const CURLcode r = CurlPerformText(h, status, body, e);
@@ -1613,6 +1676,8 @@ bool DavPutMemory(const Config& c, const std::string& effRel, const std::string&
 	curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, curl_off_t(data.size()));
 	curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
 	curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+	UploadMeter meter;
+	AttachUploadMeter(h, meter);
 	long status = 0;
 	std::string body, e;
 	const CURLcode r = CurlPerformText(h, status, body, e);
@@ -1961,11 +2026,24 @@ struct Job
 	std::string current;
 	int total = 0, done = 0, uploaded = 0, skipped = 0, failed = 0;
 	long long bytes = 0;
+	long long speed = 0;
+	int confirmId = 0;
+	int confirmAnswer = -1;
+	std::string confirmMessage;
+	std::vector<std::string> confirmArchives;
 	std::vector<std::string> logs;
 };
 
 std::mutex g_job_lock;
+std::condition_variable g_job_cv;
+int g_confirm_seq = 0;
 Job g_job;
+
+void JobSetSpeed(long long bps)
+{
+	std::lock_guard<std::mutex> l(g_job_lock);
+	g_job.speed = bps > 0 ? bps : 0;
+}
 
 void JobLog(const std::string& line)
 {
@@ -1994,6 +2072,7 @@ void JobSetCurrent(const std::string& cur)
 {
 	std::lock_guard<std::mutex> l(g_job_lock);
 	g_job.current = cur;
+	g_job.speed = 0;
 }
 
 void JobEnd(const std::string& state, const std::string& message)
@@ -2004,6 +2083,11 @@ void JobEnd(const std::string& state, const std::string& message)
 		g_job.message = message;
 		g_job.current.clear();
 		g_job.running = false;
+		g_job.speed = 0;
+		g_job.confirmId = 0;
+		g_job.confirmAnswer = -1;
+		g_job.confirmMessage.clear();
+		g_job.confirmArchives.clear();
 	}
 	OrbisLog("[vault] job %s: %s", state.c_str(), message.c_str());
 }
@@ -2011,13 +2095,28 @@ void JobEnd(const std::string& state, const std::string& message)
 std::string JobJson()
 {
 	std::lock_guard<std::mutex> l(g_job_lock);
-	char head[512];
-	snprintf(head, sizeof(head), "{\"running\":%s,\"kind\":\"%s\",\"state\":\"%s\",\"message\":\"%s\",\"current\":\"%s\","
-								   "\"total\":%d,\"done\":%d,\"uploaded\":%d,\"skipped\":%d,\"failed\":%d,\"bytes\":%lld,\"logs\":[",
-		g_job.running ? "true" : "false", JsonEscape(g_job.kind).c_str(), JsonEscape(g_job.state).c_str(),
-		JsonEscape(g_job.message).c_str(), JsonEscape(g_job.current).c_str(), g_job.total, g_job.done, g_job.uploaded,
-		g_job.skipped, g_job.failed, g_job.bytes);
-	std::string j = head;
+	char nums[256];
+	snprintf(nums, sizeof(nums), "\"total\":%d,\"done\":%d,\"uploaded\":%d,\"skipped\":%d,\"failed\":%d,"
+								 "\"bytes\":%lld,\"speed\":%lld,",
+		g_job.total, g_job.done, g_job.uploaded, g_job.skipped, g_job.failed, g_job.bytes, g_job.speed);
+	std::string j = std::string("{\"running\":") + (g_job.running ? "true" : "false") + ",\"kind\":" +
+					JStr(g_job.kind) + ",\"state\":" + JStr(g_job.state) + ",\"message\":" + JStr(g_job.message) +
+					",\"current\":" + JStr(g_job.current) + "," + nums;
+	if (g_job.state == "confirm" && g_job.confirmId > 0)
+	{
+		j += "\"confirm\":{\"id\":" + std::to_string(g_job.confirmId) + ",\"message\":" + JStr(g_job.confirmMessage) +
+			 ",\"archives\":[";
+		for (size_t i = 0; i < g_job.confirmArchives.size(); i++)
+		{
+			if (i)
+				j += ",";
+			j += JStr(g_job.confirmArchives[i]);
+		}
+		j += "]},";
+	}
+	else
+		j += "\"confirm\":null,";
+	j += "\"logs\":[";
 	for (size_t i = 0; i < g_job.logs.size(); i++)
 	{
 		if (i)
@@ -2026,6 +2125,34 @@ std::string JobJson()
 	}
 	j += "]}";
 	return j;
+}
+
+bool JobAskConfirm(const std::string& message, const std::vector<std::string>& archives, bool& timedOut)
+{
+	timedOut = false;
+	std::unique_lock<std::mutex> l(g_job_lock);
+	g_job.confirmId = ++g_confirm_seq;
+	g_job.confirmMessage = message;
+	g_job.confirmArchives = archives;
+	g_job.confirmAnswer = -1;
+	g_job.speed = 0;
+	g_job.state = "confirm";
+	g_job.message = message;
+	const bool answered = g_job_cv.wait_for(l, std::chrono::seconds(300),
+		[] { return g_job.confirmAnswer != -1; });
+	const int answer = g_job.confirmAnswer;
+	g_job.confirmId = 0;
+	g_job.confirmMessage.clear();
+	g_job.confirmArchives.clear();
+	g_job.confirmAnswer = -1;
+	g_job.state = "running";
+	g_job.message = "正在继续备份存档…";
+	if (!answered)
+	{
+		timedOut = true;
+		return false;
+	}
+	return answer == 1;
 }
 
 struct CaptureTask
@@ -2062,6 +2189,7 @@ bool JobUploadOne(const Config& c, DavCache& cache, const std::string& remoteRel
 	std::string& err)
 {
 	skipped = false;
+	JobSetSpeed(0);
 	const std::string dir = DirOf(remoteRel), name = BaseName(remoteRel);
 	if (!GetDirListing(c, cache, dir, "", err))
 		return false;
@@ -2082,6 +2210,7 @@ bool JobUploadOneMem(const Config& c, DavCache& cache, const std::string& remote
 	bool& skipped, std::string& err)
 {
 	skipped = false;
+	JobSetSpeed(0);
 	const std::string dir = DirOf(remoteRel), name = BaseName(remoteRel);
 	if (!GetDirListing(c, cache, dir, "", err))
 		return false;
@@ -2183,9 +2312,45 @@ void JobBackupCaptures(const std::vector<std::string>& ids)
 
 struct SaveTask
 {
-	LocalFile file;
+	SaveEntry save;
+	std::vector<LocalFile> files;
 	std::string uid, kind, tid;
 };
+
+struct RemoteArchive
+{
+	std::string name, hash, stamp;
+};
+
+// Archive names are "<TITLE_ID>_<16 位内容哈希>_<YYYYMMDD_HHMMSS>.zip".  Keeping the content hash in the
+// name lets the backup compare save content with the remote directory listing alone: no download is needed.
+bool ParseSaveArchiveName(const std::string& name, const std::string& tid, std::string& hash, std::string& stamp)
+{
+	const size_t p = tid.size();
+	if (name.size() != p + 37 || name.compare(0, p, tid) != 0 || name[p] != '_')
+		return false;
+	if (name.compare(name.size() - 4, 4, ".zip") != 0 || name[p + 17] != '_')
+		return false;
+	hash = name.substr(p + 1, 16);
+	for (char& ch : hash)
+	{
+		if (!isxdigit((unsigned char)ch))
+			return false;
+		ch = char(tolower((unsigned char)ch));
+	}
+	stamp = name.substr(p + 18, 15);
+	for (size_t i = 0; i < stamp.size(); i++)
+	{
+		if (i == 8)
+		{
+			if (stamp[i] != '_')
+				return false;
+		}
+		else if (!isdigit((unsigned char)stamp[i]))
+			return false;
+	}
+	return true;
+}
 
 void JobBackupSaves(const std::vector<std::string>& ids)
 {
@@ -2233,59 +2398,199 @@ void JobBackupSaves(const std::vector<std::string>& ids)
 			JobLog("存档目录为空: " + it->second.name);
 			continue;
 		}
-		for (const LocalFile& f : files)
-		{
-			SaveTask t;
-			t.file = f;
-			t.uid = uid;
-			t.kind = kind;
-			t.tid = tid;
-			tasks.push_back(t);
-		}
+		SaveTask t;
+		t.save = it->second;
+		t.files = files;
+		t.uid = uid;
+		t.kind = kind;
+		t.tid = tid;
+		tasks.push_back(t);
 	}
 	if (tasks.empty())
 	{
 		JobProgress(invalid, invalid, 0, 0, invalid, 0);
-		JobEnd(invalid ? "partial" : "done", "没有可备份的存档文件");
+		JobEnd(invalid ? "partial" : "done", "没有可压缩的存档文件");
 		return;
 	}
-	int total = int(tasks.size()) + invalid, done = invalid, uploaded = 0, skipped = 0, failed = invalid;
+	const std::string tmpdir = OrbisRoot() + "/tmp";
+	if (!OrbisMkdirs(tmpdir))
+	{
+		JobEnd("error", "无法创建临时目录: " + tmpdir);
+		return;
+	}
+	int total = int(tasks.size()) + invalid, done = invalid, uploaded = 0, skipped = 0, failed = invalid, deleted = 0;
+	int deleteFailed = 0;
 	long long bytes = 0;
 	JobProgress(total, done, 0, 0, failed, 0);
-	std::string currentSave;
 	for (const SaveTask& t : tasks)
 	{
-		const SaveEntry& s = byId[SaveId(t.kind, t.uid, t.tid)];
-		if (currentSave != s.id)
+		const SaveEntry& s = t.save;
+		JobSetCurrent(s.name + " / " + t.kind);
+		std::vector<vault::SaveFile> archiveFiles;
+		long long originalBytes = 0;
+		for (const LocalFile& f : t.files)
 		{
-			currentSave = s.id;
-			JobSetCurrent(s.name + " / " + s.kind);
+			vault::SaveFile sf;
+			sf.rel = f.rel;
+			sf.path = f.path;
+			sf.size = f.size;
+			sf.mtime = f.mtime;
+			archiveFiles.push_back(sf);
+			originalBytes += f.size;
 		}
-		const std::string rel = JoinRel(JoinRel(JoinRel(JoinRel(JoinRel(base, "saves"), t.uid), t.kind), t.tid),
-			t.file.rel);
-		bool sk = false;
 		std::string e;
-		if (!JobUploadOne(c, cache, rel, t.file, sk, e))
+		std::string hashErr;
+		const std::string hash = vault::SaveHashFiles(archiveFiles, hashErr);
+		if (hash.empty())
 		{
 			failed++;
-			JobLog("存档上传失败: " + s.name + "/" + t.file.rel + ": " + e);
+			JobLog("存档读取失败: " + s.name + ": " + hashErr);
+			done++;
+			JobProgress(total, done, uploaded, skipped, failed, bytes);
+			continue;
 		}
-		else if (sk)
+		const std::string dir = JoinRel(JoinRel(JoinRel(JoinRel(base, "saves"), t.uid), t.kind), t.tid);
+		if (!GetDirListing(c, cache, dir, "", e))
+		{
+			failed++;
+			JobLog("读取网盘存档目录失败: " + s.name + ": " + e);
+			done++;
+			JobProgress(total, done, uploaded, skipped, failed, bytes);
+			continue;
+		}
+		std::vector<RemoteArchive> archives;
+		for (const auto& kv : cache.dirs[dir])
+		{
+			RemoteArchive a;
+			if (!ParseSaveArchiveName(kv.first, t.tid, a.hash, a.stamp))
+				continue;
+			a.name = kv.first;
+			archives.push_back(a);
+		}
+		std::sort(archives.begin(), archives.end(), [](const RemoteArchive& a, const RemoteArchive& b) {
+			if (a.stamp != b.stamp)
+				return a.stamp < b.stamp;
+			return a.name < b.name;
+		});
+		bool duplicate = false;
+		for (const RemoteArchive& a : archives)
+			if (a.hash == hash)
+			{
+				duplicate = true;
+				break;
+			}
+		if (duplicate)
 		{
 			skipped++;
+			JobLog("网盘已有相同内容的存档，跳过: " + s.name);
+			done++;
+			JobProgress(total, done, uploaded, skipped, failed, bytes);
+			continue;
 		}
-		else
+		std::vector<std::string> oldNames;
+		if (c.save_keep > 0 && int(archives.size()) + 1 > c.save_keep)
 		{
-			uploaded++;
-			bytes += t.file.size;
+			const int removeCount = int(archives.size()) + 1 - c.save_keep;
+			for (int i = 0; i < removeCount && i < int(archives.size()); i++)
+				oldNames.push_back(archives[i].name);
+		}
+		bool deleteOld = !oldNames.empty();
+		if (deleteOld && c.save_prompt)
+		{
+			std::string prompt = "（" + s.name + "）游戏存档即将超出限制（每个存档最多保留 " +
+								 std::to_string(c.save_keep) + " 个），是否删除以下最早的存档？\n";
+			for (const std::string& n : oldNames)
+				prompt += "  · " + n + "\n";
+			prompt += "\n选择“确定”将删除这些旧存档并上传新存档；选择“取消”会保留全部旧存档，并依然正常上传新存档。";
+			JobLog("等待确认是否删除旧存档: " + s.name);
+			bool timedOut = false;
+			const bool yes = JobAskConfirm(prompt, oldNames, timedOut);
+			if (timedOut)
+			{
+				JobLog("等待确认超时，保留旧存档并继续上传: " + s.name);
+				deleteOld = false;
+			}
+			else if (yes)
+				JobLog("已确认删除最早的旧存档并继续上传: " + s.name);
+			else
+			{
+				JobLog("选择保留旧存档，继续正常上传: " + s.name);
+				deleteOld = false;
+			}
+		}
+		const time_t now = time(nullptr);
+		const std::string archiveName = t.tid + "_" + hash + "_" + vault::SaveTimestamp(now) + ".zip";
+		const std::string tmpPath = tmpdir + "/" + t.tid + "_" + hash + ".zip.tmp";
+		long long zipSize = 0;
+		std::string zipErr;
+		if (!vault::SaveBuildZip(archiveFiles, tmpPath, hash, zipSize, zipErr))
+		{
+			failed++;
+			JobLog("存档压缩失败: " + s.name + ": " + zipErr);
+			unlink(tmpPath.c_str());
+			done++;
+			JobProgress(total, done, uploaded, skipped, failed, bytes);
+			continue;
+		}
+		LocalFile zf;
+		zf.rel = archiveName;
+		zf.path = tmpPath;
+		zf.size = zipSize;
+		zf.mtime = (long long)now;
+		bool sk = false;
+		e.clear();
+		const bool ok = JobUploadOne(c, cache, JoinRel(dir, archiveName), zf, sk, e);
+		unlink(tmpPath.c_str());
+		if (!ok)
+		{
+			failed++;
+			JobLog("存档上传失败: " + s.name + " (" + archiveName + "): " + e);
+			done++;
+			JobProgress(total, done, uploaded, skipped, failed, bytes);
+			continue;
+		}
+		if (sk)
+		{
+			skipped++;
+			JobLog("网盘已存在，跳过: " + archiveName);
+			done++;
+			JobProgress(total, done, uploaded, skipped, failed, bytes);
+			continue;
+		}
+		uploaded++;
+		bytes += zipSize;
+		JobLog("上传完成: " + s.name + " / " + archiveName + " (" + SizeStr(zipSize) + "，原始 " +
+			   SizeStr(originalBytes) + ") [ZIP 无加密]");
+		if (deleteOld)
+		{
+			for (const std::string& n : oldNames)
+			{
+				if (DoDelete(c, JoinRel(dir, n)))
+				{
+					deleted++;
+					JobLog("已删除旧存档: " + n);
+					cache.dirs[dir].erase(n);
+				}
+				else
+				{
+					deleteFailed++;
+					JobLog("旧存档删除失败: " + n);
+				}
+			}
 		}
 		done++;
 		JobProgress(total, done, uploaded, skipped, failed, bytes);
 	}
-	char msg[256];
-	snprintf(msg, sizeof(msg), "完成：上传 %d 个文件，已存在跳过 %d 个，失败 %d 个（共 %s）", uploaded, skipped, failed,
-		SizeStr(bytes).c_str());
-	JobEnd(failed ? "partial" : "done", msg);
+	char msg[384];
+	if (deleteFailed)
+		snprintf(msg, sizeof(msg),
+			"完成：上传 %d 个存档，已存在跳过 %d 个，失败 %d 个，删除旧存档 %d 个，另有 %d 个旧存档删除失败（共 %s，压缩包不含加密）",
+			uploaded, skipped, failed, deleted, deleteFailed, SizeStr(bytes).c_str());
+	else
+		snprintf(msg, sizeof(msg),
+			"完成：上传 %d 个存档，已存在跳过 %d 个，失败 %d 个，删除旧存档 %d 个（共 %s，压缩包不含加密）",
+			uploaded, skipped, failed, deleted, SizeStr(bytes).c_str());
+	JobEnd(failed || deleteFailed ? "partial" : "done", msg);
 }
 
 void JobTelegram(const std::vector<std::string>& ids)
@@ -2464,6 +2769,8 @@ std::string StatusJson()
 		 ",\"api\":" + JStr(c.tg_api) + ",\"proxy\":" + JStr(c.tg_proxy) + "}";
 	j += ",\"auth\":{\"user\":" + JStr(c.auth_user) + ",\"pass_set\":" + (c.auth_pass.empty() ? "false" : "true") + "}";
 	j += ",\"insecure_tls\":" + std::string(c.insecure_tls ? "true" : "false");
+	j += ",\"save_settings\":{\"keep\":" + std::to_string(c.save_keep) + ",\"prompt\":" +
+		 (c.save_prompt ? "true" : "false") + "}";
 	j += "}";
 	return j;
 }
@@ -3178,6 +3485,31 @@ void SaveSettingsFromForm(const FormFields& f, std::string& err)
 	}
 	if (FormHas(f, "clear_auth_pass"))
 		nc.auth_pass.clear();
+	if (const std::string* v = FormFirst(f, "save_keep"))
+	{
+		const std::string t = Trim(*v);
+		char* end = nullptr;
+		const long n = t.empty() ? -1 : strtol(t.c_str(), &end, 10);
+		if (t.empty() || n < 0 || n > 100 || !end || *end)
+		{
+			err = "每个存档最多保留数量必须是 0 到 100 的整数（0 表示不限制）";
+			return;
+		}
+		nc.save_keep = int(n);
+	}
+	if (const std::string* v = FormFirst(f, "save_prompt"))
+	{
+		const std::string t = Lower(Trim(*v));
+		if (t == "1" || t == "true" || t == "on")
+			nc.save_prompt = true;
+		else if (t == "0" || t == "false" || t.empty())
+			nc.save_prompt = false;
+		else
+		{
+			err = "存档保留提示开关的取值无效";
+			return;
+		}
+	}
 	nc.insecure_tls = FormHas(f, "insecure_tls");
 	if (!SaveConfig(nc, err))
 		return;
@@ -3226,6 +3558,52 @@ void HandlePost(int fd, const HttpReq& req, const FormFields& f)
 			SendJson(fd, 200, ApiError(err));
 		else
 			SendJson(fd, 200, ApiOk(req.path == "/api/telegram" ? "已开始发送到 Telegram" : "已开始后台备份"));
+		return;
+	}
+	if (req.path == "/api/job/confirm")
+	{
+		const std::string* idv = FormFirst(f, "id");
+		const std::string* av = FormFirst(f, "answer");
+		char* end = nullptr;
+		const long id = idv ? strtol(idv->c_str(), &end, 10) : 0;
+		bool accepted = false, keepOld = false;
+		std::string msg;
+		{
+			std::lock_guard<std::mutex> l(g_job_lock);
+			if (g_job.state != "confirm" || g_job.confirmId == 0)
+				msg = "当前没有待确认的存档删除提示";
+			else if (!idv || !end || *end || id != g_job.confirmId)
+				msg = "确认请求已过期，请刷新后重试";
+			else if (!av)
+				msg = "缺少确认选项";
+			else
+			{
+				const std::string a = Lower(Trim(*av));
+				if (a == "1" || a == "true" || a == "yes")
+				{
+					g_job.confirmAnswer = 1;
+					g_job.state = "running";
+					g_job.message = "已确认删除旧存档，上传新存档后执行";
+					accepted = true;
+				}
+				else if (a == "0" || a == "false" || a == "no")
+				{
+					g_job.confirmAnswer = 0;
+					g_job.state = "running";
+					g_job.message = "已选择保留旧存档，继续上传新存档";
+					accepted = true;
+					keepOld = true;
+				}
+				else
+					msg = "确认选项无效";
+			}
+			if (accepted)
+				g_job_cv.notify_all();
+		}
+		if (accepted)
+			SendJson(fd, 200, ApiOk(keepOld ? "将保留旧存档并继续上传" : "将删除旧存档并继续上传"));
+		else
+			SendJson(fd, 200, ApiError(msg));
 		return;
 	}
 	if (req.path == "/api/delete")
